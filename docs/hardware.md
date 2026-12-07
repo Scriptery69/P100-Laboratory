@@ -10,7 +10,7 @@
 | RAM | 247 GB usable DDR4 (2133 MT/s, the platform maximum for this CPU; cannot be raised) |
 | GPUs | 4× NVIDIA Tesla P100-PCIE-16GB (GP100, `sm_60`, 16 GB HBM2 each, 64 GB total), all at PCIe 3.0 x16 |
 | GPU power | Separate 1600 W PSU for the GPUs |
-| GPU cooling | Passive P100s cooled by fans driven by an ESP32 fan controller reading GPU temperatures |
+| GPU cooling | The P100s are passive cards. Two stacks of 120 mm fans push air through them. The fan speed is **governed by `nvidia-smi` through an ESP32** (details below) |
 | Storage | System: SATA SSD (Samsung 850 PRO). Models: two NVMe drives (2 TB and 4 TB) |
 | OS / driver | Ubuntu (kernel 7.0), NVIDIA driver 580.x (the last branch that supports Pascal), CUDA 12.9 toolchain |
 
@@ -26,6 +26,38 @@ This list explains most of the engineering in this repository:
 | CUDA graphs in llama.cpp (disabled for cc < 7.0) | Kernel-launch overhead dominates when not using speculative decoding | Opt-in `CLAUDE_CUDA_GRAPHS_PASCAL=1` (+20% without MTP) |
 | Volta+ all-reduce in llama.cpp | `-sm tensor` falls back to a slow "butterfly" path | Build with NCCL 2.32 (conda-forge) |
 | `cp.async`, FP8 | FlashInfer and modern paged-attention lose their advantage | Not used |
+
+## Photos
+
+![The whole build: four Tesla P100s on PCIe extenders in front of the open dual-Xeon workstation](images/all.jpeg)
+
+*The whole build: the four P100s sit on PCIe riser extenders in front of the open workstation (two Xeon E5-2699 v3 under the
+tower coolers), fed by the separate GPU power supply (yellow cables).*
+
+| | |
+|---|---|
+| ![GPU cooling: stacked fans pushing air through the passive P100 heatsinks](images/cooling.jpeg) | ![The four P100s on extenders, seen from the bracket side](images/gpu_on_extenders.jpeg) |
+| *Cooling: stacked fans blowing straight into the passive P100 heatsinks.* | *The four cards on extenders, bracket side; foam strips seal the gaps between cards so the air goes through the fins.* |
+
+## GPU cooling: fans governed by `nvidia-smi` through an ESP32
+
+A Tesla P100 has no fan of its own; it expects server airflow. Here the airflow comes from ordinary fans, controlled like this:
+
+1. A small root daemon (`p100fan`, a systemd service) reads every GPU's temperature with **`nvidia-smi`** every 2 s.
+2. It maps the temperature to a PWM duty cycle with a linear curve: 10% at ≤ 35 °C, rising to 100% at ≥ 55 °C.
+3. It sends the duty to an **ESP32** over USB serial (CP2102, 115 200 baud). The ESP32 generates the PWM signals for two fan
+   groups: group A cools GPU0 + GPU2, group B cools GPU1 + GPU3. Each group follows the hotter of its two cards.
+4. The ESP32 acknowledges every command. Manual overrides (`p100fan set A 70`) can only raise the speed, never lower it.
+
+Safety behaviour:
+
+- If `nvidia-smi` stops answering (for example after a driver update without a reboot), the fans go to **100%** and a desktop alert
+  appears.
+- If the ESP32 stops acknowledging, the daemon logs a critical alert instead of shutting the machine down.
+- Warning at 65 °C, critical at 75 °C.
+
+In practice the cards stay at 43–52 °C under full load. This is also why an unattended NVIDIA driver update showed up as
+"fans stuck at 100% all day" (see [operations.md](operations.md)).
 
 ## PCIe, NUMA and P2P topology
 

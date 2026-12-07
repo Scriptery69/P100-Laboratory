@@ -8,7 +8,7 @@
 | GPU watchdog ([`paznic-gpu.py`](../tools/monitoring/paznic-gpu.py)) | ECC, retired pages and Xid every 10 s. On an alarm it stops all GPU work, drops to stock clocks and locks the launcher until acknowledged (see [overclocking.md](overclocking.md)). |
 | SSD watchdog ([`paznic-ssd.py`](../tools/monitoring/paznic-ssd.py)) | SMART every 10 min on SATA and NVMe. Alarms on SMART failure, critical warning, new media/CRC/reallocated errors, spare drop, wear crossing a new 10% step, or over-temperature. New NVMe error-log entries only produce a warning (often benign). |
 | Power and thermal logger ([`power_logger.py`](../tools/monitoring/power_logger.py)) | 1 line per second with `fsync`: per-GPU W, temperature, clocks, utilization, P-state and throttle reasons, CPU temperature, load and free RAM. Kept 14 days. Built to diagnose sudden power losses. |
-| Fan controller | ESP32-driven fans for the passive P100s. If the ESP32 link is lost, it now only raises a critical log alert instead of shutting the machine down. |
+| Fan controller (`p100fan`) | Reads GPU temperatures with `nvidia-smi` every 2 s and sends the PWM duty to an ESP32 over USB serial (see [hardware.md](hardware.md#gpu-cooling-fans-governed-by-nvidia-smi-through-an-esp32)). If `nvidia-smi` fails, the fans go to 100%. If the ESP32 link is lost, it raises a critical log alert instead of shutting the machine down. |
 | Desktop alerts | Persistent notifications with an "I've seen it" button. Also checks every 30 min whether a new NVIDIA driver was installed or is pending. |
 | Boot report | Message with the overclock state and kernel/driver mismatch warnings. |
 

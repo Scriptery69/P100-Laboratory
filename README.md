@@ -21,6 +21,11 @@ The repository contains:
 
 Model weights, binaries, logs and anything machine-specific are **not** included.
 
+![The P100 Laboratory machine: four Tesla P100s on PCIe extenders in front of a dual-Xeon workstation](docs/images/all.jpeg)
+
+*The machine: 4× Tesla P100 16 GB on PCIe extenders, 2× Xeon E5-2699 v3, 247 GB RAM, and a separate GPU power supply. The fans
+are governed by `nvidia-smi` through an ESP32. More photos and details are in [docs/hardware.md](docs/hardware.md).*
+
 ---
 
 ## Headline results (December 2026)
