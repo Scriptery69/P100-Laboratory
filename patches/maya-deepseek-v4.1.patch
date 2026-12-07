@@ -1,0 +1,1253 @@
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/src/ds4/claude_q5k_p100.cuh b/src/ds4/claude_q5k_p100.cuh
+--- a/src/ds4/claude_q5k_p100.cuh	1970-01-01 02:00:00.000000000 +0200
++++ b/src/ds4/claude_q5k_p100.cuh	2026-12-05 19:37:17.774850473 +0200
+@@ -0,0 +1,160 @@
++// [Claude] 2026-11-21: Q5_K GEMV for P100 (sm_60) in maya-ds4: float32 arithmetic instead of emulated dp4a.
++// Ported from our llama.cpp patch, ggml/src/ggml-cuda/claude-fmv.cuh (claude_fmv_q5_K1).
++// P100 has no dp4a: mv_kernel (one lane = one sub-block of 32, int8 product via vmad) stays ALU-bound (~120-150 GB/s
++// on DeepSeek's attention and shared experts, Q5_K). Here x = xq * xd (exactly the values mv_kernel uses)
++// lives in shared memory as float, quant bytes become float through the 2^23 trick (prmt + fadd), then FMA.
++// A group of 8 lanes = one Q5_K block (256 values) of a row; each lane 32 values.
++// Single column only (decoding without windows). The result differs from mv_kernel only by rounding.
++// On by default on cc 6.0; CLAUDE_Q5K=0 turns it off, CLAUDE_Q5K=1 forces it on any card.
++#pragma once
++#include <cstdint>
++#include <cstdlib>
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++// [Codex] Namespace used by upstream after the strata -> maya rename.
++namespace maya::ds4::gguf::iq::claude {
++
++template <int i>
++__device__ __forceinline__ float b2f(const uint32_t q) {
++    return __int_as_float(__byte_perm(q, 0x4B, 0x4550 | i)) - 8388608.0f;
++}
++__device__ __forceinline__ float dot4(const uint32_t q, const float4 y, float acc) {
++    acc = fmaf(b2f<0>(q), y.x, acc);
++    acc = fmaf(b2f<1>(q), y.y, acc);
++    acc = fmaf(b2f<2>(q), y.z, acc);
++    acc = fmaf(b2f<3>(q), y.w, acc);
++    return acc;
++}
++
++// Q5_K block (ggml): half d, half dmin | scales[12] | qh[32] | qs[128] = 176 bytes
++__device__ __forceinline__ float q5k_part(const uint8_t* __restrict__ b, const int p, const int l0,
++                                          const float* __restrict__ ylo, const float sylo, const float syhi) {
++    const uint4 w = __ldg((const uint4*) (b + 48 + p * 32 + l0));
++    const uint4 h = __ldg((const uint4*) (b + 16 + l0));
++    const uint32_t ww[4] = {w.x, w.y, w.z, w.w};
++    const uint32_t hh[4] = {h.x, h.y, h.z, h.w};
++    float dlo = 0.0f, dhi = 0.0f;
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        const uint32_t hs = hh[c] >> (2 * p);
++        const uint32_t qlo = (ww[c] & 0x0F0F0F0F) | ((hs << 4) & 0x10101010);
++        const uint32_t qhi = ((ww[c] >> 4) & 0x0F0F0F0F) | ((hs << 3) & 0x10101010);
++        dlo = dot4(qlo, *(const float4*) (ylo + 4 * c), dlo);
++        dhi = dot4(qhi, *(const float4*) (ylo + 32 + 4 * c), dhi);
++    }
++    const uint32_t s0 = __ldg((const uint32_t*) (b + 4 + 0));
++    const uint32_t s1 = __ldg((const uint32_t*) (b + 4 + 4));
++    const uint32_t s2 = __ldg((const uint32_t*) (b + 4 + 8));
++    const int sh = 16 * (p & 1);
++    const uint32_t a0 = s0 >> sh, a1 = s1 >> sh, a2 = s2 >> sh;
++    const uint32_t sc = p < 2 ? (a0 & 0x3F3F) : ((a2 & 0x0F0F) | ((a0 >> 2) & 0x3030));
++    const uint32_t mn = p < 2 ? (a1 & 0x3F3F) : (((a2 >> 4) & 0x0F0F) | ((a1 >> 2) & 0x3030));
++    const float2 dm = __half22float2(__ldg((const __half2*) b));
++    return dm.x * (b2f<0>(sc) * dlo + b2f<1>(sc) * dhi) - dm.y * (b2f<0>(mn) * sylo + b2f<1>(mn) * syhi);
++}
++
++struct Job {
++    const uint8_t* w; size_t ld; int k, n;
++    const int8_t* xq; const float* xd; float* y; const float* bias; float alpha;
++};
++constexpr int kMaxJ = 8;
++struct Jobs8 { Job j[kMaxJ]; };
++
++// block: 8 warps x 4 groups x R rows; grid (row blocks, jobs or heads). x in chunks of kc values
++// (a multiple of 256): with all of x in shared memory (up to 37 KB at k 8192) only one block fit per SM - wo_b 176 -> 77 us
++// heads: job = j[0] shifted by blockIdx.y steps (ws, xs, ds, ys)
++template <int R>
++__global__ void __launch_bounds__(256) q5k_mv1(const Jobs8 J, int heads, size_t ws, size_t xs, size_t ds, size_t ys, int kc) {
++    extern __shared__ float sy[];
++    Job b = J.j[heads ? 0 : blockIdx.y];
++    if (heads) {
++        b.w += (size_t) blockIdx.y * ws; b.xq += (size_t) blockIdx.y * xs;
++        b.xd += (size_t) blockIdx.y * ds; b.y += (size_t) blockIdx.y * ys;
++    }
++    const int k = b.k;
++    float* ssum = sy + kc + kc / 16;
++    const int tid = threadIdx.y * 32 + threadIdx.x, nthr = blockDim.x * blockDim.y;
++    const int row_blk = blockDim.y * 4 * R;
++    if ((int) blockIdx.x * row_blk >= b.n) return;   // (uniform per block)
++    const int lane = threadIdx.x, gi = lane >> 3, t8 = lane & 7, p = t8 >> 1, l0 = (t8 & 1) * 16;
++    const int row0 = ((blockIdx.x * blockDim.y + threadIdx.y) * 4 + gi) * R;
++    float acc[R];
++#pragma unroll
++    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
++    for (int c0 = 0; c0 < k; c0 += kc) {
++        const int cl = min(kc, k - c0);
++        if (c0) __syncthreads();
++        // x = xq * xd, padded by 4 floats every 64 (no bank conflicts on LDS.128)
++        for (int i = tid; i < cl / 4; i += nthr) {
++            const char4 q = ((const char4*) (b.xq + c0))[i];
++            const float d = b.xd[(c0 + 4 * i) / 32];
++            ((float4*) sy)[i + i / 16] = make_float4(q.x * d, q.y * d, q.z * d, q.w * d);
++        }
++        __syncthreads();
++        for (int i = tid; i < cl / 16; i += nthr) {
++            const float4* q = (const float4*) (sy + 16 * i + (i / 4) * 4);
++            float t = 0.0f;
++#pragma unroll
++            for (int c = 0; c < 4; ++c) t += (q[c].x + q[c].y) + (q[c].z + q[c].w);
++            ssum[i] = t;
++        }
++        __syncthreads();
++        const int nb = cl / 256, ib0 = c0 / 256;
++#pragma unroll 2
++        for (int il = 0; il < nb; ++il) {
++            const int yo = il * 256 + p * 64 + l0;
++            const float* ylo = sy + yo + (yo / 64) * 4;
++            const float sylo = ssum[yo / 16], syhi = ssum[yo / 16 + 2];
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++                const int row = min(row0 + r, b.n - 1);
++                acc[r] += q5k_part(b.w + (size_t) row * b.ld + (size_t) (ib0 + il) * 176, p, l0, ylo, sylo, syhi);
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        float v = acc[r];
++#pragma unroll
++        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFF, v, off);
++        const int row = row0 + r;
++        if (t8 == 0 && row < b.n) b.y[row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
++    }
++}
++
++inline bool on_device() {
++    static const int mode = [] { const char* e = std::getenv("CLAUDE_Q5K"); return e ? std::atoi(e) : -1; }();
++    if (mode == 0) return false;
++    if (mode == 1) return true;
++    static int cc[64] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
++    if (cc[dev] == 0) {
++        int ma = 0, mi = 0;
++        cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
++        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
++        cc[dev] = ma * 10 + mi;
++    }
++    return cc[dev] == 60;
++}
++inline bool fits(const uint8_t* w, size_t ld, int k, int ncol, size_t ycs) {
++    (void) ycs;
++    return ncol == 1 && k % 256 == 0 && k <= 8192 && ld % 16 == 0 && ((uintptr_t) w % 16) == 0;
++}
++inline int kc_for(int k) { return k >= 8192 ? 4096 : k < 2048 ? k : 2048; }
++inline size_t smem_for(int kc) { return (size_t) (kc + kc / 16 + kc / 16) * sizeof(float); }
++inline int r_for(int k, int n) { (void) k; return n >= 16384 ? 2 : 1; }   // (measured: q5k_mb.cu microbenchmark)
++
++inline void launch(const Jobs8& J, int nj, int max_n, int max_k, int R, int heads, size_t ws, size_t xs, size_t ds,
++                   size_t ys, cudaStream_t s) {
++    const dim3 block(32, 8);
++    const int rows = 8 * 4 * R;
++    const dim3 grid((unsigned) ((max_n + rows - 1) / rows), (unsigned) (heads ? heads : nj));
++    const int kc = kc_for(max_k);
++    const size_t sm = smem_for(kc);
++    if (R == 2) q5k_mv1<2><<<grid, block, sm, s>>>(J, heads, ws, xs, ds, ys, kc);
++    else q5k_mv1<1><<<grid, block, sm, s>>>(J, heads, ws, xs, ds, ys, kc);
++}
++
++}  // namespace maya::ds4::gguf::iq::claude
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/src/ds4/codex_sm60.cuh b/src/ds4/codex_sm60.cuh
+--- a/src/ds4/codex_sm60.cuh	1970-01-01 02:00:00.000000000 +0200
++++ b/src/ds4/codex_sm60.cuh	2026-12-05 19:36:15.400087033 +0200
+@@ -0,0 +1,23 @@
++// [Claude] 2026-11-21: force-included (nvcc -include) in the maya-ds4 build for P100 (sm_60).
++// 1) __dp4a: Maya's fallback (include/maya/kernels/dp4a.hpp, byte-wise vmad).
++// 2) nvcuda::wmma is missing below sm_70: stubs that stop the kernel (__trap). Tensor-core kernels are never
++//    launched on Pascal: the host selects them only with compute capability >= 7 (tc_ok / q8_tc_dev in ds4_gguf.cu, ds4_iq.cu).
++#pragma once
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++#include "maya/kernels/dp4a.hpp" // [Codex] The header was moved upstream.
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
++#include <mma.h>
++namespace nvcuda { namespace wmma {
++struct matrix_a {}; struct matrix_b {}; struct accumulator {}; struct row_major {}; struct col_major {};
++enum layout_t { mem_row_major, mem_col_major };
++template <typename Use, int M, int N, int K, typename T, typename L = void> struct fragment {
++    enum { num_elements = 8 }; T x[8];
++};
++template <typename F, typename V> __device__ inline void fill_fragment(F&, const V&) { __trap(); }
++template <typename F, typename P> __device__ inline void load_matrix_sync(F&, const P*, unsigned) { __trap(); }
++template <typename F, typename P> __device__ inline void load_matrix_sync(F&, const P*, unsigned, layout_t) { __trap(); }
++template <typename P, typename F> __device__ inline void store_matrix_sync(P*, const F&, unsigned, layout_t) { __trap(); }
++template <typename D, typename A, typename B, typename C> __device__ inline void mma_sync(D&, const A&, const B&, const C&) { __trap(); }
++} }
++#endif
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/src/ds4/ds4_gguf_cpu.hpp b/src/ds4/ds4_gguf_cpu.hpp
+--- a/src/ds4/ds4_gguf_cpu.hpp	2026-12-05 15:38:23.000000000 +0200
++++ b/src/ds4/ds4_gguf_cpu.hpp	2026-12-06 02:30:54.611367238 +0200
+@@ -87,6 +87,15 @@
+                         float* const* ff, int r0, int r1, float limit);
+ void iq_cpu_q4x_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0,
+                      int r1);
++// [Gemini] P3: IQ1_M re-encoded to 4 bits/weight (exact LUT {-9,-7,-1,+1,+7,+9}) in free RAM for nt >= 2
++// on the fast path (opt-in MAYA_DS4_IQ1M_Q4=1; disabled automatically with MAYA_DS4_LANE_PARITY=1).
++bool iq_cpu_q4_iq1m_ok(int type);
++size_t iq_cpu_q4_iq1m_row_bytes(int n);
++void iq_cpu_q4_iq1m_convert(const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst);
++void iq_cpu_q4_iq1m_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
++                            float* const* ff, int r0, int r1, float limit);
++void iq_cpu_q4_iq1m_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0,
++                         int r1);
+ /// The length of the rows the lane will run (its experts' inputs), before its first call: the choice between this
+ /// CPU's row forms (own()) is timed on rows of it - the first one said is kept
+ void iq_cpu_row_hint(int n);
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/src/ds4/ds4_iq_cpu.cpp b/src/ds4/ds4_iq_cpu.cpp
+--- a/src/ds4/ds4_iq_cpu.cpp	2026-12-05 15:38:23.000000000 +0200
++++ b/src/ds4/ds4_iq_cpu.cpp	2026-12-06 02:31:59.294983763 +0200
+@@ -551,6 +551,207 @@
+     }
+ }
+ 
++// [Gemini] P3: IQ1_M re-encoded to 4 bits/weight (codes 0..5 -> {-9,-7,-1,+1,+7,+9}, exactly 8*g + delta).
++// Per-row layout (138 B/block aligned to 32 B):
++//   [0 .. nb*128): 4 pairs x 32 B/block (low nibble = half 2*p, high nibble = half 2*p+1)
++//   [nb*128 .. nb*136): 8 B sc_pair[i*8 + h] = s_lo | (s_hi << 3) (0..63 -> kSc16x3)
++//   [nb*136 .. nb*138): nb x uint16_t F16 d
++size_t q4_iq1m_row_bytes(int n) {
++    const size_t nb = (size_t) n / QK_K;
++    return (nb * (128 + 8 + 2) + 31) & ~(size_t) 31;
++}
++alignas(64) uint64_t g_q4iq1m_pos[2048], g_q4iq1m_neg[2048];
++void build_q4_iq1m() {
++    for (int idx = 0; idx < 2048; ++idx) {
++        uint64_t vp = 0, vn = 0;
++        const uint64_t grid = iq1s_grid[idx];
++        for (int k = 0; k < 8; ++k) {
++            const int gv = (int) (int8_t) ((grid >> (8 * k)) & 0xffu);
++            const uint8_t cp = gv < 0 ? 1u : gv == 0 ? 3u : 5u;   // 8*gv + 1 in {-7, +1, +9}
++            const uint8_t cn = gv < 0 ? 0u : gv == 0 ? 2u : 4u;   // 8*gv - 1 in {-9, -1, +7}
++            vp |= (uint64_t) cp << (8 * k);
++            vn |= (uint64_t) cn << (8 * k);
++        }
++        g_q4iq1m_pos[idx] = vp;
++        g_q4iq1m_neg[idx] = vn;
++    }
++}
++bool q4_iq1m_grid_ok() {
++    for (int idx = 0; idx < 2048; ++idx) {
++        const uint64_t grid = iq1s_grid[idx];
++        for (int k = 0; k < 8; ++k) {
++            const int gv = (int) (int8_t) ((grid >> (8 * k)) & 0xffu);
++            if (gv != -1 && gv != 0 && gv != 1) return false;
++        }
++    }
++    return true;
++}
++void q4_iq1m_convert_row(const uint8_t* src, int n, uint8_t* dst) {
++    static std::once_flag once;
++    std::call_once(once, build_q4_iq1m);
++    const int nb = n / QK_K;
++    uint8_t* sc = dst + (size_t) nb * 128;
++    uint8_t* dd = dst + (size_t) nb * (128 + 8);
++    const size_t end = (size_t) nb * (128 + 8 + 2);
++    std::memset(dst + end, 0, q4_iq1m_row_bytes(n) - end);
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t* b = src + (size_t) i * sizeof(block_iq1_m);
++        uint16_t scales[4];
++        std::memcpy(scales, b + 48, sizeof scales);
++        const uint16_t dh = (uint16_t) ((scales[0] >> 12) | ((scales[1] >> 8) & 0x00f0u) |
++                                        ((scales[2] >> 4) & 0x0f00u) | (scales[3] & 0xf000u));
++        std::memcpy(dd + 2 * i, &dh, 2);
++        for (int p = 0; p < 4; ++p) {
++            sc[i * 8 + 2 * p] = (uint8_t) (scales[p] & 63u);
++            sc[i * 8 + 2 * p + 1] = (uint8_t) ((scales[p] >> 6) & 63u);
++            const uint8_t* qs = b + 8 * p;
++            const uint8_t* qh = b + 32 + 4 * p;
++            uint8_t* out = dst + (size_t) i * 128 + 32 * p;
++            for (int k = 0; k < 4; ++k) {
++                const uint8_t qhb_lo = qh[k / 2];
++                const unsigned h_lo = (k & 1) ? (qhb_lo >> 4) : (qhb_lo & 15u);
++                const unsigned idx_lo = qs[k] | ((h_lo & 7u) << 8);
++                const uint64_t lo = (h_lo & 8u) ? g_q4iq1m_neg[idx_lo] : g_q4iq1m_pos[idx_lo];
++
++                const uint8_t qhb_hi = qh[(4 + k) / 2];
++                const unsigned h_hi = (k & 1) ? (qhb_hi >> 4) : (qhb_hi & 15u);
++                const unsigned idx_hi = qs[4 + k] | ((h_hi & 7u) << 8);
++                const uint64_t hi = (h_hi & 8u) ? g_q4iq1m_neg[idx_hi] : g_q4iq1m_pos[idx_hi];
++
++                const uint64_t v = lo | (hi << 4);
++                std::memcpy(out + 8 * k, &v, 8);
++            }
++        }
++    }
++}
++struct Sc16x3Tab {
++    alignas(32) int16_t v[64][16]{};
++    constexpr Sc16x3Tab() {
++        for (int k = 0; k < 64; ++k)
++            for (int l = 0; l < 16; ++l)
++                v[k][l] = (int16_t) (2 * ((l < 8 ? k : (k >> 3)) & 7) + 1);
++    }
++};
++constexpr Sc16x3Tab kSc16x3;
++
++template <int NT>
++IQ_AVX2 void q4_iq1m_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out,
++                               int r0, int r1) {
++    const __m256i m4 = _mm256_set1_epi8(0x0f);
++    const __m256i mag_lut = _mm256_setr_epi8(9, 7, 1, 1, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   //
++                                             9, 7, 1, 1, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
++    const __m256i sgn_lut = _mm256_setr_epi8(-1, -1, -1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   //
++                                             -1, -1, -1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
++    for (int r = r0; r < r1; ++r) {
++        const uint8_t* row = w + (size_t) r * rb;
++        const uint8_t* sc = row + (size_t) nb * 128;
++        const uint8_t* dd = row + (size_t) nb * (128 + 8);
++        __m256 accf[NT];
++        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
++        for (int i = 0; i < nb; ++i) {
++            __m256i acci[NT];
++            for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
++            for (int p = 0; p < 4; ++p) {
++                const __m256i q = _mm256_loadu_si256((const __m256i*) (row + (size_t) i * 128 + 32 * p));
++                {
++                    const __m256i idx = _mm256_and_si256(q, m4);
++                    const __m256i mag = _mm256_shuffle_epi8(mag_lut, idx);
++                    const __m256i sgn = _mm256_shuffle_epi8(sgn_lut, idx);
++                    const __m256i scv = _mm256_load_si256((const __m256i*) kSc16x3.v[sc[i * 8 + 2 * p]]);
++                    for (int t = 0; t < NT; ++t) {
++                        const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * p));
++                        const __m256i ys = _mm256_sign_epi8(yv, sgn);
++                        acci[t] = _mm256_add_epi32(acci[t], _mm256_madd_epi16(_mm256_maddubs_epi16(mag, ys), scv));
++                    }
++                }
++                {
++                    const __m256i idx = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
++                    const __m256i mag = _mm256_shuffle_epi8(mag_lut, idx);
++                    const __m256i sgn = _mm256_shuffle_epi8(sgn_lut, idx);
++                    const __m256i scv = _mm256_load_si256((const __m256i*) kSc16x3.v[sc[i * 8 + 2 * p + 1]]);
++                    for (int t = 0; t < NT; ++t) {
++                        const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * p + 32));
++                        const __m256i ys = _mm256_sign_epi8(yv, sgn);
++                        acci[t] = _mm256_add_epi32(acci[t], _mm256_madd_epi16(_mm256_maddubs_epi16(mag, ys), scv));
++                    }
++                }
++            }
++            uint16_t dh;
++            std::memcpy(&dh, dd + 2 * i, 2);
++            const float dx = h2f(dh);
++            for (int t = 0; t < NT; ++t)
++                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
++        }
++        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(accf[t]);
++    }
++}
++void q4_iq1m_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
++                    int r1) {
++    const int nb = n / QK_K;
++    for (int t0 = 0; t0 < nt; t0 += 4) {
++        const block_q8_K* y[4];
++        float* o[4];
++        const int c = nt - t0 < 4 ? nt - t0 : 4;
++        for (int t = 0; t < c; ++t) {
++            y[t] = (const block_q8_K*) act[t0 + t];
++            o[t] = out[t0 + t];
++        }
++        switch (c) {
++            case 1: q4_iq1m_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
++            case 2: q4_iq1m_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
++            case 3: q4_iq1m_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
++            default: q4_iq1m_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
++        }
++    }
++}
++bool q4_iq1m_check() {
++    ggml_cpu_init();
++    constexpr int kN = 1024, kR = 8, kNT = 4;
++    const size_t raw_rb = ggml_row_size(GGML_TYPE_IQ1_M, kN);
++    const size_t q4_rb = q4_iq1m_row_bytes(kN);
++    std::vector<uint8_t> raw(raw_rb * kR), q4(q4_rb * kR);
++    uint64_t st = 0x517CC1B727220A95ULL;
++    auto nxt = [&] { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
++    for (uint8_t& b : raw) b = (uint8_t) nxt();
++    for (size_t o = 0; o < raw.size(); o += sizeof(block_iq1_m)) {
++        const ggml_fp16_t d = ggml_fp32_to_fp16(0.0025f);
++        for (int j = 0; j < 4; ++j) {
++            uint16_t w;
++            std::memcpy(&w, &raw[o + 48 + 2 * j], 2);
++            w = (uint16_t) ((w & 0x0fffu) | (((d >> (4 * j)) & 15u) << 12));
++            std::memcpy(&raw[o + 48 + 2 * j], &w, 2);
++        }
++    }
++    for (int r = 0; r < kR; ++r) q4_iq1m_convert_row(raw.data() + (size_t) r * raw_rb, kN, q4.data() + (size_t) r * q4_rb);
++    const auto* tr = ggml_get_type_traits_cpu(GGML_TYPE_IQ1_M);
++    const auto* qtr = ggml_get_type_traits_cpu(tr->vec_dot_type);
++    const size_t act_b = ggml_row_size(tr->vec_dot_type, kN);
++    std::vector<uint8_t> act(act_b * kNT);
++    const void* ap[kNT];
++    std::vector<float> x(kN);
++    for (int t = 0; t < kNT; ++t) {
++        for (float& v : x) v = ((float) (int64_t) (nxt() % 2001) - 1000.f) * 1e-3f;
++        qtr->from_float(x.data(), act.data() + (size_t) t * act_b, kN);
++        ap[t] = act.data() + (size_t) t * act_b;
++    }
++    for (int nt : {1, 2, 3, 4}) {
++        float o_q4[kNT][kR] = {};
++        float* qp[kNT];
++        for (int t = 0; t < nt; ++t) qp[t] = o_q4[t];
++        q4_iq1m_rows_n(q4.data(), q4_rb, kN, ap, nt, qp, 0, kR);
++        for (int r = 0; r < kR; ++r) {
++            for (int t = 0; t < nt; ++t) {
++                float ref = 0.0f;
++                tr->vec_dot(kN, &ref, 0, raw.data() + (size_t) r * raw_rb, 0, ap[t], 0, 1);
++                const double diff = std::fabs((double) ref - (double) o_q4[t][r]);
++                const double rel = diff / std::max(1e-5, (double) std::fabs(ref));
++                if (!std::isfinite(o_q4[t][r]) || rel > 1e-4) return false;
++            }
++        }
++    }
++    return true;
++}
++
+ // ---- iq_rows_avx2's rows for a CPU with AVX but not AVX2 (Sandy / Ivy Bridge): each 32-value chunk as two 128-bit
+ // halves.
+ // ggml-cpu's AVX dots for these types (built where AVX2 is not) sum the same exact int32 lanes - lanes 0-3 a chunk's
+@@ -2008,6 +2209,92 @@
+ #endif
+ }
+ 
++// [Gemini] P3: public API for IQ1_M re-encoded to 4 bits (q4_iq1m)
++bool iq_cpu_q4_iq1m_ok(int type) {
++#if defined(IQ_X86)
++    if (type != GGML_TYPE_IQ1_M) return false;
++    static const bool ok = [] {
++        if (!isa().avx2) return false;
++        const bool good = q4_iq1m_grid_ok() && q4_iq1m_check();
++        if (!good) std::fprintf(stderr, "ds4: CPU lane: q4_iq1m self-check failed - not used\n");
++        return good;
++    }();
++    return ok;
++#else
++    (void) type;
++    return false;
++#endif
++}
++
++size_t iq_cpu_q4_iq1m_row_bytes(int n) {
++#if defined(IQ_X86)
++    return q4_iq1m_row_bytes(n);
++#else
++    (void) n;
++    return 0;
++#endif
++}
++
++void iq_cpu_q4_iq1m_convert(const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst) {
++#if defined(IQ_X86)
++    const size_t rb = q4_iq1m_row_bytes(n);
++    for (int r = 0; r < rows; ++r) q4_iq1m_convert_row(src + (size_t) r * src_row, n, dst + (size_t) r * rb);
++#else
++    (void) src, (void) src_row, (void) rows, (void) n, (void) dst;
++#endif
++}
++
++void iq_cpu_q4_iq1m_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
++                            float* const* ff, int r0, int r1, float limit) {
++#if defined(IQ_X86)
++    if (r1 <= r0) return;
++    const int nr = r1 - r0;
++    const size_t rb = q4_iq1m_row_bytes(f.n_embd);
++    thread_local std::vector<float> buf;
++    thread_local std::vector<float*> go, uo;
++    buf.resize((size_t) 2 * nt * nr);
++    go.resize((size_t) nt);
++    uo.resize((size_t) nt);
++    for (int t = 0; t < nt; ++t) {
++        go[(size_t) t] = buf.data() + (size_t) t * nr;
++        uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
++    }
++    q4_iq1m_rows_n(gate, rb, f.n_embd, act, nt, go.data(), r0, r1);
++    q4_iq1m_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);
++    for (int t = 0; t < nt; ++t)
++        for (int r = 0; r < nr; ++r) {
++            float g = go[(size_t) t][r], u = uo[(size_t) t][r];
++#ifdef MAYA_LING_SWIGLU
++            if (limit < 0.0f) {
++                const float L = -limit;
++                ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
++                continue;
++            }
++#endif
++            if (limit > 0.0f) {
++                g = std::fmin(g, limit);
++                u = std::fmin(std::fmax(u, -limit), limit);
++            }
++            ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
++        }
++#else
++    (void) f, (void) gate, (void) up, (void) act, (void) nt, (void) ff, (void) r0, (void) r1, (void) limit;
++#endif
++}
++
++void iq_cpu_q4_iq1m_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0,
++                         int r1) {
++#if defined(IQ_X86)
++    if (r1 <= r0) return;
++    thread_local std::vector<float*> o;
++    o.resize((size_t) nt);
++    for (int t = 0; t < nt; ++t) o[(size_t) t] = out[t] + r0;
++    q4_iq1m_rows_n(down, q4_iq1m_row_bytes(f.n_ff), f.n_ff, hq, nt, o.data(), r0, r1);
++#else
++    (void) f, (void) down, (void) hq, (void) nt, (void) out, (void) r0, (void) r1;
++#endif
++}
++
+ int iq_cpu_act_type(int type) {
+     kc::NativeFmt n;
+     std::string err;
+@@ -2076,6 +2363,12 @@
+ void iq_cpu_q4x_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int,
+                         float) {}
+ void iq_cpu_q4x_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
++bool iq_cpu_q4_iq1m_ok(int) { return false; }
++size_t iq_cpu_q4_iq1m_row_bytes(int) { return 0; }
++void iq_cpu_q4_iq1m_convert(const uint8_t*, size_t, int, int, uint8_t*) {}
++void iq_cpu_q4_iq1m_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int,
++                            int, float) {}
++void iq_cpu_q4_iq1m_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
+ void iq_cpu_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+ bool iq_cpu_own_rows(int) { return false; }
+ void iq_cpu_iq1s_rows(bool) {}
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/src/ds4/ds4_iq.cu b/src/ds4/ds4_iq.cu
+--- a/src/ds4/ds4_iq.cu	2026-12-05 15:38:23.000000000 +0200
++++ b/src/ds4/ds4_iq.cu	2026-12-05 19:37:17.779850214 +0200
+@@ -4,6 +4,7 @@
+ #include "ds4_iq1_codes.hpp"
+ #include "ds4_par_exp.h"
+ #include "ds4_pdl.cuh"
++#include "claude_q5k_p100.cuh"   // [Claude] 2026-11-21: float Q5_K GEMV for P100
+ #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
+ #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
+ #include "maya/prefill/moe_mmq.hpp"
+@@ -3221,6 +3222,23 @@
+                 max_c = std::max(max_c, jobs[k].ncol);
+                 done[k] = true;
+             }
++            // [Claude] 2026-11-21: Q5_K on P100 -> claude::q5k_mv1 (float), if all jobs have one column
++            // [Codex] Keeps upstream's wide dispatch for Q8.
++            if (t == kQ5_K && max_c == 1 && claude::on_device()) {
++                claude::Jobs8 C{};
++                bool ok = true;
++                int max_k = 0;
++                for (int q = 0; q < nj && ok; ++q) {
++                    const MvJob& m = J.j[q];
++                    ok = claude::fits(m.w, m.ld, m.k, m.ncol, m.ycs);
++                    C.j[q] = {m.w, m.ld, m.k, m.n, m.xq, m.xd, m.y, m.bias, m.alpha};
++                    max_k = std::max(max_k, m.k);
++                }
++                if (ok) {
++                    claude::launch(C, nj, max_n, max_k, claude::r_for(max_k, max_n), 0, 0, 0, 0, 0, s);
++                    continue;
++                }
++            }
+ #define MV_(T) mv_nc<T>(J, nj, max_n, max_c, s, wide)
+             DS4_IQ_SWITCH_MV(t, MV_)
+ #undef MV_
+@@ -3230,6 +3248,15 @@
+ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,
+               cudaStream_t s) {
+     if (H <= 0 || b.n <= 0 || b.k % block_values(b.type) != 0 || b.ncol < 1 || b.ncol > 16) return false;
++    // [Claude] 2026-11-21: Q5_K on P100 (one column): one launch for all heads
++    if (b.type == kQ5_K && b.ncol == 1 && claude::on_device() && claude::fits(b.w, b.ld, b.k, b.ncol, b.ycs) &&
++        w_stride % 16 == 0 && xq_stride % 4 == 0) {
++        claude::Jobs8 C{};
++        C.j[0] = {b.w, b.ld, b.k, b.n, b.xq, b.xd, b.y, b.bias, b.alpha};
++        claude::launch(C, 1, b.n, b.k, claude::r_for(b.k, b.n), H, w_stride, xq_stride, xd_stride, y_stride, s);
++        return true;
++    }
++    // [Codex] The Q5_K path comes before upstream's wide selection for Q8.
+     const bool wide = b.type == kQ8_0 && q8_wide() && ((uintptr_t) b.w & 3u) == 0 && w_stride % 4 == 0 && b.k % 64 == 0 &&
+                       b.ld == (size_t) b.k / 32 * 34;
+ #define MVH_(T) mv_heads_nc<T>(b, H, w_stride, xq_stride, xd_stride, y_stride, s, wide)
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/src/ds4/ds4_lane_parity.cpp b/src/ds4/ds4_lane_parity.cpp
+--- a/src/ds4/ds4_lane_parity.cpp	2026-12-05 15:38:23.000000000 +0200
++++ b/src/ds4/ds4_lane_parity.cpp	2026-12-05 23:43:13.297458790 +0200
+@@ -38,6 +38,7 @@
+ namespace {
+ 
+ constexpr int kIQ2_XXS = 16, kIQ3_XXS = 18, kIQ3_S = 21, kIQ2_S = 22;
++constexpr int kIQ2_XS = 17, kIQ1_M = 29;   // [Claude] 2026-12-05: DeepSeek GSQ-RCO IQ2_XXS (IQ1_M / IQ2_XS / IQ2_XXS experts)
+ constexpr int kMXFP4 = 39;      // (a GGUF's expert format: 32 values a block, an E8M0 scale then 16 code bytes)
+ constexpr int kMaxT = 8;        // activations a call (the CPU lane's entries hold at most 8 tokens)
+ constexpr int kGuLanes = 32;    // ds4_iq.cu: kGuRW 1 -> 32 lanes a gate / up row
+@@ -50,6 +51,8 @@
+         case kIQ3_XXS: return 98;
+         case kIQ3_S: return 110;
+         case kMXFP4: return 17;
++        case kIQ2_XS: return 74;   // [Claude]
++        case kIQ1_M: return 56;    // [Claude]
+         default: return 0;
+     }
+ }
+@@ -92,6 +95,31 @@
+     return f;
+ }
+ 
++// [Claude] 2026-12-05: IQ1_M - ds4_iq1_codes.hpp: a group's 8 codes 8 g + 1 (g in -1, 0, 1 from ggml's iq1s_grid) or 8 g - 1
++// (the delta's sign bit set), as int8 bytes; d16: the F16 block scale from the top nibbles of the 4 scale words
++inline uint64_t iq1m_group(uint32_t idx, uint32_t neg) {
++    const uint64_t g = iq1s_grid[idx & 2047u];
++    uint64_t r = 0;
++    for (int j = 0; j < 8; ++j) {
++        const int v = (int) (int8_t) ((g >> (8 * j)) & 255u);
++        r |= (uint64_t) (uint8_t) (int8_t) (8 * v + (neg ? -1 : 1)) << (8 * j);
++    }
++    return r;
++}
++inline uint16_t iq1m_d16(uint32_t s01, uint32_t s23) {
++    return (uint16_t) (((s01 >> 12) & 0xFu) | ((s01 >> 24) & 0xF0u) | ((s23 >> 4) & 0xF00u) | ((s23 >> 16) & 0xF000u));
++}
++inline void iq1m_scales(uint32_t s01, uint32_t s23, int ib, int& s0, int& s1) {
++    const uint32_t w = ((ib >> 1) < 2 ? s01 : s23) >> (16 * ((ib >> 1) & 1) + 6 * (ib & 1));
++    s0 = 2 * (int) (w & 7u) + 1;
++    s1 = 2 * (int) ((w >> 3) & 7u) + 1;
++}
++inline uint32_t ld4c(const uint8_t* p) {
++    uint32_t v;
++    std::memcpy(&v, p, 4);
++    return v;
++}
++
+ // A 32-value sub-block as ds4_iq.cu's decode<T> makes it: 4 groups of 8 magnitudes (g[l]: byte j = value 8 l + j's),
+ // their signs (sg[l] bit j: value 8 l + j negative), the scale d and the halves' multipliers s0 (values 0..15), s1.
+ struct Sub {
+@@ -128,6 +156,39 @@
+         }
+         s.s0 = s.s1 = 2 * (int) (a1 >> 28) + 1;
+         s.d = h2f(b) * 0.125f;
++    } else if (type == kIQ2_XS) {   // [Claude] ds4_iq.cu decode<kIQ2_XS>: 4 x (9-bit grid index | 7 sign bits), a scale a half
++        const uint8_t* q = b + 2 + 8 * ib;
++        const uint32_t sc = b[66 + ib];
++        for (int l = 0; l < 4; ++l) {
++            uint16_t v;
++            std::memcpy(&v, q + 2 * l, 2);
++            s.g[l] = iq2xs_grid[v & 511u];
++            s.sg[l] = ksigns8((uint32_t) v >> 9);
++        }
++        s.s0 = 2 * (int) (sc & 15) + 1;
++        s.s1 = 2 * (int) (sc >> 4) + 1;
++        s.d = h2f(b) * 0.125f;
++    } else if (type == kIQ1_M) {    // [Claude] ds4_iq.cu iq1_load / iq1_decode<kIQ1_M>: codes 8 g +- 1, magnitudes and signs
++        uint16_t h16;
++        std::memcpy(&h16, b + 32 + 2 * ib, 2);
++        const uint32_t q4 = ld4c(b + 4 * ib), h = h16, s01 = ld4c(b + 48), s23 = ld4c(b + 52);
++        for (int l = 0; l < 4; ++l) {
++            const uint64_t c = iq1m_group(((q4 >> (8 * l)) & 255u) | (((h >> (4 * l)) & 7u) << 8), (h >> (4 * l + 3)) & 1u);
++            uint64_t m = 0;
++            uint32_t sg = 0;
++            for (int j = 0; j < 8; ++j) {
++                const int v = (int) (int8_t) ((c >> (8 * j)) & 255u);
++                m |= (uint64_t) (uint8_t) (v < 0 ? -v : v) << (8 * j);
++                if (v < 0) sg |= 1u << j;
++            }
++            s.g[l] = m;
++            s.sg[l] = sg;
++        }
++        iq1m_scales(s01, s23, ib, s.s0, s.s1);
++        uint8_t dh[2];
++        const uint16_t d16 = iq1m_d16(s01, s23);
++        std::memcpy(dh, &d16, 2);
++        s.d = h2f(dh) * 0.125f;
+     } else if (type == kIQ2_S) {
+         const uint8_t* qs = b + 2;
+         const uint32_t i4 = ld2(qs + 4 * ib), sg4 = ld2(qs + 32 + 4 * ib), h = b[66 + ib], sc = b[74 + ib];
+@@ -217,7 +278,9 @@
+ // The same rows with the integer dots in AVX2 (exact: the sums are integers either way); every float operation as above
+ uint64_t g_ksx[256];   // sign byte -> 8 bytes of +1 / -1 (bit j set: byte j -1), for _mm256_sign_epi8
+ uint64_t g_kx7[128];
++uint64_t g_iq1m[4096];   // [Claude] IQ1_M: (neg << 11) | grid index -> the group's 8 int8 codes
+ void init_ksx() {
++    for (uint32_t e = 0; e < 4096; ++e) g_iq1m[e] = iq1m_group(e & 2047u, e >> 11);
+     for (int v = 0; v < 256; ++v) {
+         uint64_t m = 0;
+         for (int j = 0; j < 8; ++j) m |= (uint64_t) (((v >> j) & 1) ? 0xFFu : 0x01u) << (8 * j);
+@@ -270,6 +333,37 @@
+             s0[ib] = s1[ib] = 2 * (int) (a1 >> 28) + 1;
+         }
+         d = h2f(b) * 0.125f;
++    } else if constexpr (TYPE == kIQ2_XS) {   // [Claude]
++        for (int ib = 0; ib < 8; ++ib) {
++            const uint8_t* q = b + 2 + 8 * ib;
++            uint16_t v[4];
++            std::memcpy(v, q, 8);
++            const __m256i g = _mm256_set_epi64x((long long) iq2xs_grid[v[3] & 511u], (long long) iq2xs_grid[v[2] & 511u],
++                                                (long long) iq2xs_grid[v[1] & 511u], (long long) iq2xs_grid[v[0] & 511u]);
++            const __m256i sg = _mm256_set_epi64x((long long) g_kx7[v[3] >> 9], (long long) g_kx7[v[2] >> 9],
++                                                 (long long) g_kx7[v[1] >> 9], (long long) g_kx7[v[0] >> 9]);
++            ws[ib] = _mm256_sign_epi8(g, sg);
++            s0[ib] = 2 * (int) (b[66 + ib] & 15) + 1;
++            s1[ib] = 2 * (int) (b[66 + ib] >> 4) + 1;
++        }
++        d = h2f(b) * 0.125f;
++    } else if constexpr (TYPE == kIQ1_M) {   // [Claude] the codes straight from g_iq1m (signed int8, |c| <= 9)
++        const uint32_t s01 = ld4u(b + 48), s23 = ld4u(b + 52);
++        for (int ib = 0; ib < 8; ++ib) {
++            const uint32_t q4 = ld4u(b + 4 * ib);
++            uint16_t h16;
++            std::memcpy(&h16, b + 32 + 2 * ib, 2);
++            const uint32_t h = h16;
++            ws[ib] = _mm256_set_epi64x((long long) g_iq1m[((q4 >> 24) & 255u) | (((h >> 12) & 15u) << 8)],
++                                       (long long) g_iq1m[((q4 >> 16) & 255u) | (((h >> 8) & 15u) << 8)],
++                                       (long long) g_iq1m[((q4 >> 8) & 255u) | (((h >> 4) & 15u) << 8)],
++                                       (long long) g_iq1m[(q4 & 255u) | ((h & 15u) << 8)]);
++            iq1m_scales(s01, s23, ib, s0[ib], s1[ib]);
++        }
++        uint8_t dh[2];
++        const uint16_t d16 = iq1m_d16(s01, s23);
++        std::memcpy(dh, &d16, 2);
++        d = h2f(dh) * 0.125f;
+     } else if constexpr (TYPE == kIQ2_S) {
+         const uint8_t* qs = b + 2;
+         for (int ib = 0; ib < 8; ++ib) {
+@@ -328,7 +422,7 @@
+ template <int TYPE, int LPR>
+ PAR_AVX2 void rows_avx2_t(const uint8_t* w, int k, const void* const* act, int nt, int r0, int r1, float (*sums)[kMaxT],
+                           size_t rs) {
+-    constexpr bool kHalves = TYPE == kIQ2_S;   // (the others: s0 == s1)
++    constexpr bool kHalves = TYPE == kIQ2_S || TYPE == kIQ2_XS || TYPE == kIQ1_M;   // (the others: s0 == s1) [Claude] + IQ2_XS, IQ1_M
+     constexpr bool kMx = TYPE == kMXFP4;       // (a block is a sub-block; its own E8M0 scale)
+     constexpr int NQ = LPR / 8;                // (the lanes as vectors of 8)
+     const size_t rb = (size_t) (k / (kMx ? 32 : 256)) * (size_t) block_bytes(TYPE);
+@@ -434,6 +528,8 @@
+     switch (type) {
+         case kIQ2_XXS: return rows_avx2_lpr<kIQ2_XXS>(w, k, act, nt, lpr, r0, r1, sums, rs);
+         case kIQ2_S: return rows_avx2_lpr<kIQ2_S>(w, k, act, nt, lpr, r0, r1, sums, rs);
++        case kIQ2_XS: return rows_avx2_lpr<kIQ2_XS>(w, k, act, nt, lpr, r0, r1, sums, rs);   // [Claude]
++        case kIQ1_M: return rows_avx2_lpr<kIQ1_M>(w, k, act, nt, lpr, r0, r1, sums, rs);     // [Claude]
+         case kIQ3_XXS: return rows_avx2_lpr<kIQ3_XXS>(w, k, act, nt, lpr, r0, r1, sums, rs);
+         case kMXFP4: return rows_avx2_lpr<kMXFP4>(w, k, act, nt, lpr, r0, r1, sums, rs);
+         default: return rows_avx2_lpr<kIQ3_S>(w, k, act, nt, lpr, r0, r1, sums, rs);
+@@ -489,6 +585,10 @@
+         for (int b = 0; b < k / 256; ++b) {
+             uint8_t* p = w.data() + (size_t) r * rb + (size_t) b * rbb;
+             const uint16_t h = (uint16_t) (0x1000u + (rng() % 0x1800u)) | (uint16_t) ((rng() & 1u) << 15);
++            if (type == kIQ1_M) {   // [Claude] IQ1_M: d's 16 bits in the top nibbles of the 4 scale words (bytes 49, 51, 53, 55)
++                for (int i = 0; i < 4; ++i) p[49 + 2 * i] = (uint8_t) ((p[49 + 2 * i] & 0x0fu) | (((h >> (4 * i)) & 15u) << 4));
++                continue;
++            }
+             std::memcpy(p, &h, 2);
+         }
+     return w;
+@@ -502,7 +602,7 @@
+     std::mt19937 rng(0x644u);
+     bool same = true;
+ #ifdef MAYA_LING_SWIGLU   // (maya-ling only: the k lists live in a vector; every other engine takes the #else)
+-    for (int type : {kIQ2_XXS, kIQ2_S, kIQ3_XXS, kIQ3_S, kMXFP4}) {
++    for (int type : {kIQ2_XXS, kIQ2_S, kIQ3_XXS, kIQ3_S, kMXFP4, kIQ2_XS, kIQ1_M}) {
+         // (MXFP4 too in the band sizes a tensor-parallel member's FFN takes: 32-value blocks, not a multiple of 256 -
+         //  the AVX2 rows' scalar tail there)
+         const std::vector<int> ks = (type == kMXFP4) ? std::vector<int>{256, 1056, 1152, 1248, 2304, 5120}
+@@ -510,7 +610,7 @@
+         for (int k : ks) {
+ #else
+     static constexpr int ks_mx[] = {256, 1056, 1152, 1248, 2304, 5120}, ks_iq[] = {256, 2304, 5120};
+-    for (int type : {kIQ2_XXS, kIQ2_S, kIQ3_XXS, kIQ3_S, kMXFP4})
++    for (int type : {kIQ2_XXS, kIQ2_S, kIQ3_XXS, kIQ3_S, kMXFP4, kIQ2_XS, kIQ1_M})
+         // (the lists named: a range-for over a ternary of initializer_list keeps the lists' object but not their
+         //  backing arrays - a pre-C++23 dangle that left k garbage on gcc 13, a std::length_error at load - so the
+         //  lists are spans of arrays that live here; MXFP4 too in the band sizes a tensor-parallel member's FFN
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/src/ds4/ds4_model.cu b/src/ds4/ds4_model.cu
+--- a/src/ds4/ds4_model.cu	2026-12-05 15:38:23.000000000 +0200
++++ b/src/ds4/ds4_model.cu	2026-12-06 03:44:16.656933658 +0200
+@@ -2092,6 +2092,12 @@
+     std::vector<std::array<uint8_t*, kMaxNH>> ram_part;   // slot -> its parts
+     std::vector<std::array<size_t, 4>> cp_lay;       // layer -> part offsets of gate, up, down rows; a part's bytes
+     std::vector<int> copy_spare;                      // layer -> its spare slot (-1: none)
++    // [Gemini] P3: IQ1_M -> q4_iq1m re-encoding in free RAM for nt >= 2 (opt-in MAYA_DS4_IQ1M_Q4=1; off automatically in parity mode)
++    std::vector<std::array<uint8_t*, kMaxNH>> q4_iq1m_part;
++    std::vector<std::array<size_t, 4>> q4_iq1m_lay;
++    std::vector<uint8_t*> q4_iq1m_chunks;
++    std::vector<size_t> q4_iq1m_chunk_bytes;
++    int q4_iq1m_min_nt = 2;
+     // MAYA_DS4_COPY_SWAP=1 (copy mode, opt-in, DS4_COPY_SWAP too): the copies follow the routes, as the RAM tier's do. DISK_SKIP_W never computes
+     // an expert it leaves out, so its pages never come off the SSD and it is left out wherever it is picked light, all
+     // through a conversation; but its heat counts those picks too. A layer's hottest expert read from the files takes
+@@ -2581,6 +2587,9 @@
+             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
+             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
+         }
++        // [Gemini] P3: free the q4_iq1m RAM blocks
++        for (size_t i = 0; i < q4_iq1m_chunks.size(); ++i)
++            os::anon_free(q4_iq1m_chunks[i], q4_iq1m_chunk_bytes[i]);
+         for (size_t di = 0; di < prof_pool.size(); ++di) {
+             if (cudaSetDevice((int) di) != cudaSuccess) continue;
+             for (cudaEvent_t e : prof_pool[di]) (void) cudaEventDestroy(e);
+@@ -3470,6 +3479,31 @@
+             for (int X = 0; X < NH; ++X)
+                 std::memcpy(ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], blob + l.lay.trellis[r] + (size_t) X * nb, nb);
+         }
++        q4_iq1m_convert_slot(l, s);
++    }
++    // [Gemini] P3: q4_iq1m conversion/access per RAM slot (also updated automatically on VRAM->RAM swap)
++    void q4_iq1m_convert_slot(const Layer& l, int s) const {
++        if (s < 0 || (size_t) s >= q4_iq1m_part.size() || q4_iq1m_part[(size_t) s][0] == nullptr) return;
++        const auto& lay = q4_iq1m_lay[(size_t) l.il];
++        for (int r = 0; r < 3; ++r) {
++            if (lay[(size_t) r] == SIZE_MAX) continue;
++            const int rows = mx_n(r) / NH;
++            const int k = r < 2 ? g.dim : g.ff;
++            const size_t src_rb = mx_row_b(l, r);
++            for (int X = 0; X < NH; ++X) {
++                const uint8_t* src = ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
++                uint8_t* dst = q4_iq1m_part[(size_t) s][(size_t) X] + lay[(size_t) r];
++                gg::iq_cpu_q4_iq1m_convert(src, src_rb, rows, k, dst);
++            }
++        }
++    }
++    const uint8_t* q4_iq1m_ent_part(const Layer& l, const LaneEnt& en, int r, int X) const {
++        if (q4_iq1m_part.empty() || en.src[r] != nullptr || !copy_mode || l.ram.empty()) return nullptr;
++        const int s = l.ram[(size_t) en.e];
++        if (s < 0 || (size_t) s >= q4_iq1m_part.size()) return nullptr;
++        const size_t off = q4_iq1m_lay[(size_t) l.il][(size_t) r];
++        if (off == SIZE_MAX || q4_iq1m_part[(size_t) s][(size_t) X] == nullptr) return nullptr;
++        return q4_iq1m_part[(size_t) s][(size_t) X] + off;
+     }
+     // expert e (from the file) -> its blob; and member m of nm's part of a blob (gate / up rows [m n_ff / nm, ..), down
+     // inputs of the same range: in each row the blocks [m n_ff / nm / 32, ..)) and back
+@@ -5128,6 +5162,8 @@
+                          cs_margin, cs_every);
+         }
+         if (pk.gguf) make_pools();
++        // [Gemini] P3: IQ1_M -> q4_iq1m re-encoding in free RAM at load time (opt-in MAYA_DS4_IQ1M_Q4=1)
++        q4_iq1m_init();
+         if (chunk > 0) {
+             // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
+             // An OS that will not lock them all keeps them unpinned (#521: Windows counts page-locked memory against its
+@@ -10233,6 +10269,158 @@
+                          gg::mx_tier_report());
+         }
+     }
++    // [Gemini] P3: re-encodes the hottest IQ1_M experts in RAM to q4_iq1m (4 bits/weight) on each NUMA node.
++    // Opt-in MAYA_DS4_IQ1M_Q4=1; disabled automatically with MAYA_DS4_LANE_PARITY=1; only nt >= 2 by default.
++    void q4_iq1m_init() {
++        const char* env_on = ds4_env("DS4_IQ1M_Q4");
++        const bool req = env_on != nullptr && std::atoi(env_on) != 0;
++        if (!req) return;
++        if (lane_par || gg::lane_parity()) {
++            std::fprintf(stderr, "ds4: q4_iq1m: disabled automatically because MAYA_DS4_LANE_PARITY=1\n");
++            return;
++        }
++        if (!copy_mode || ram_part.empty() || pools.empty()) {
++            std::fprintf(stderr, "ds4: q4_iq1m: skipped (requires copy_mode in RAM)\n");
++            return;
++        }
++        if (const char* v = ds4_env("DS4_IQ1M_Q4_MIN_NT"); v != nullptr && *v != '\0')
++            q4_iq1m_min_nt = std::max(1, std::atoi(v));
++        else
++            q4_iq1m_min_nt = 2;
++
++        const double t0 = now_ms();
++        q4_iq1m_lay.assign(L.size(), {SIZE_MAX, SIZE_MAX, SIZE_MAX, 0});
++        for (const Layer& l : L) {
++            const bool gu_ok = gg::iq_cpu_q4_iq1m_ok(gg::expert_type(l.lay, 0)) &&
++                               gg::iq_cpu_q4_iq1m_ok(gg::expert_type(l.lay, 1)) &&
++                               (g.dim % 256 == 0) && (g.ff % NH == 0);
++            const bool d_ok = gg::iq_cpu_q4_iq1m_ok(gg::expert_type(l.lay, 2)) &&
++                              (g.ff % 256 == 0) && (g.dim % NH == 0);
++            size_t off = 0;
++            if (gu_ok) {
++                const size_t pb = align256((size_t) (g.ff / NH) * gg::iq_cpu_q4_iq1m_row_bytes(g.dim));
++                q4_iq1m_lay[(size_t) l.il][0] = off;
++                off += pb;
++                q4_iq1m_lay[(size_t) l.il][1] = off;
++                off += pb;
++            }
++            if (d_ok) {
++                const size_t pb = align256((size_t) (g.dim / NH) * gg::iq_cpu_q4_iq1m_row_bytes(g.ff));
++                q4_iq1m_lay[(size_t) l.il][2] = off;
++                off += pb;
++            }
++            q4_iq1m_lay[(size_t) l.il][3] = off;
++        }
++
++        struct Cand {
++            int il, e, slot;
++            double score;
++        };
++        std::vector<Cand> cands;
++        for (const Layer& l : L) {
++            const size_t part_b = q4_iq1m_lay[(size_t) l.il][3];
++            if (part_b == 0 || l.ram.empty()) continue;
++            const double exp_b = (double) part_b * (double) NH;
++            for (int e = 0; e < l.n_exp; ++e) {
++                const int s = l.ram[(size_t) e];
++                if (s < 0) continue;
++                const double heat = prof.empty() ? 1.0 : (double) prof[(size_t) l.il * g.n_exp + (size_t) e] + 1.0;
++                cands.push_back({l.il, e, s, heat / exp_b});
++            }
++        }
++        if (cands.empty()) {
++            std::fprintf(stderr, "ds4: q4_iq1m: no eligible IQ1_M experts in RAM\n");
++            return;
++        }
++        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
++
++        const uint64_t avail = ram_room();
++        const double reserve = std::max((double) ram_margin(), 32e9);
++        const double free_b = avail == ~uint64_t{0} ? 64e9 : std::max(0.0, (double) avail - reserve);
++        double budget = std::min(free_b * 0.75, 64e9);
++        if (const char* v = ds4_env("DS4_IQ1M_Q4_GB"); v != nullptr && *v != '\0')
++            budget = std::min(free_b, std::max(0.0, std::atof(v)) * 1e9);
++
++        std::vector<std::vector<int>> lay_slots(L.size());
++        std::vector<std::pair<int, int>> conv_jobs;   // (il, slot)
++        double used = 0.0;
++        for (const Cand& c : cands) {
++            const size_t part_b = q4_iq1m_lay[(size_t) c.il][3];
++            const bool first_in_lay = lay_slots[(size_t) c.il].empty();
++            int extra = 0;
++            if (first_in_lay) {
++                if ((size_t) c.il < copy_spare.size() && copy_spare[(size_t) c.il] >= 0) ++extra;
++                if ((size_t) c.il < cs_free.size() && cs_free[(size_t) c.il] >= 0) ++extra;
++            }
++            const double add = (double) part_b * (double) NH * (double) (1 + extra);
++            if (used + add > budget) continue;
++            used += add;
++            if (first_in_lay) {
++                if ((size_t) c.il < copy_spare.size() && copy_spare[(size_t) c.il] >= 0)
++                    lay_slots[(size_t) c.il].push_back(copy_spare[(size_t) c.il]);
++                if ((size_t) c.il < cs_free.size() && cs_free[(size_t) c.il] >= 0)
++                    lay_slots[(size_t) c.il].push_back(cs_free[(size_t) c.il]);
++            }
++            lay_slots[(size_t) c.il].push_back(c.slot);
++            conv_jobs.push_back({c.il, c.slot});
++        }
++        if (conv_jobs.empty()) {
++            std::fprintf(stderr, "ds4: q4_iq1m: RAM budget too small (budget %.1f GB)\n", budget / 1e9);
++            return;
++        }
++
++        q4_iq1m_part.assign(ram_part.size(), {nullptr, nullptr, nullptr, nullptr});
++        size_t alloc_bytes = 0;
++        for (size_t il = 0; il < L.size(); ++il) {
++            const auto& sls = lay_slots[il];
++            if (sls.empty()) continue;
++            const size_t part_b = q4_iq1m_lay[il][3];
++            const size_t bytes = sls.size() * part_b;
++            std::array<uint8_t*, kMaxNH> base{};
++            bool ok = true;
++            for (int X = 0; X < NH && ok; ++X) {
++                base[(size_t) X] = (uint8_t*) node_map(bytes, X, NH, false);
++                ok = base[(size_t) X] != nullptr;
++                if (ok) {
++                    q4_iq1m_chunks.push_back(base[(size_t) X]);
++                    q4_iq1m_chunk_bytes.push_back(bytes);
++                }
++            }
++            if (!ok) {
++                std::fprintf(stderr, "ds4: q4_iq1m: allocation failed for layer %zu (%.2f GB)\n", il,
++                             (double) bytes * NH / 1e9);
++                continue;
++            }
++            alloc_bytes += bytes * (size_t) NH;
++            for (size_t i = 0; i < sls.size(); ++i)
++                for (int X = 0; X < NH; ++X)
++                    q4_iq1m_part[(size_t) sls[i]][(size_t) X] = base[(size_t) X] + i * part_b;
++        }
++
++        // Convert in parallel on each NUMA node (local first-touch on Node 0 and Node 1)
++        std::function<void(int)> cf[4];
++        for (int X = 0; X < NH; ++X)
++            cf[X] = [&, X](int j) {
++                const int il = conv_jobs[(size_t) j].first;
++                const int s = conv_jobs[(size_t) j].second;
++                if (q4_iq1m_part[(size_t) s][(size_t) X] == nullptr) return;
++                const Layer& l = L[(size_t) il];
++                const auto& lay = q4_iq1m_lay[(size_t) il];
++                for (int r = 0; r < 3; ++r) {
++                    if (lay[(size_t) r] == SIZE_MAX) continue;
++                    const int rows = mx_n(r) / NH;
++                    const int k = r < 2 ? g.dim : g.ff;
++                    const uint8_t* src = ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) il][(size_t) r];
++                    uint8_t* dst = q4_iq1m_part[(size_t) s][(size_t) X] + lay[(size_t) r];
++                    gg::iq_cpu_q4_iq1m_convert(src, mx_row_b(l, r), rows, k, dst);
++                }
++            };
++        run_nodes((int) conv_jobs.size(), cf);
++        std::fprintf(stderr,
++                     "ds4: q4_iq1m: converted %zu / %zu IQ1_M CPU experts (%.2f GB, min_nt=%d, %d NUMA part%s) in %.2f s\n",
++                     conv_jobs.size(), cands.size(), (double) alloc_bytes / 1e9, q4_iq1m_min_nt, NH, NH > 1 ? "s" : "",
++                     (now_ms() - t0) / 1000.0);
++    }
+     // The CPU lane's configuration measured on this host, once its experts are placed: each of lane_cfgs() times the
+     // same calls - 4 CPU-lane experts of one token, as a decode step's layer hands the lane, going round 24 experts of
+     // one layer so the weights come from RAM and not from the CPU's caches (read once first: the page cache or the
+@@ -11564,6 +11752,12 @@
+     using Ent = LaneEnt;
+     void run_nodes(int n, const std::function<void(int)>* f, int ph = -1) {
+         static const bool stats = std::getenv("DS4_CPU_STATS") != nullptr;
++        // [Gemini] P7: start the remote NUMA nodes (X = NH-1..1) before X = 0
++        // so the QPI signal to Node 1 leaves first (bit-identical; MAYA_DS4_NUMA_REV=0 reverts to 0..NH-1)
++        static const bool numa_rev = [] {
++            const char* v = ds4_env("DS4_NUMA_REV");
++            return v == nullptr || std::atoi(v) != 0;
++        }();
+         if (stats && ph >= 0) {   // (each job's own time, summed: the phase's work beside its wall time)
+             std::function<void(int)> g[4];
+             for (int X = 0; X < NH; ++X)
+@@ -11575,12 +11769,18 @@
+                                              std::memory_order_relaxed);
+                     cpu_job_n[ph].fetch_add(1, std::memory_order_relaxed);
+                 };
+-            for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, g[X]);
++            if (numa_rev)
++                for (int X = NH - 1; X >= 0; --X) pools[(size_t) X]->start(n, g[X]);
++            else
++                for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, g[X]);
+             pools[0]->help();
+             for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
+             return;
+         }
+-        for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
++        if (numa_rev)
++            for (int X = NH - 1; X >= 0; --X) pools[(size_t) X]->start(n, f[X]);
++        else
++            for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
+         pools[0]->help();
+         for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
+     }
+@@ -11861,15 +12061,42 @@
+             const int t = en.tok[i];
+             return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
+         };
++        // [Gemini] P4: parallelize xquant and hquant on pools[0] (bit-identical; MAYA_DS4_PAR_AUX=0 reverts to sequential)
++        static const bool par_aux = [] {
++            const char* v = ds4_env("DS4_PAR_AUX");
++            return v == nullptr || std::atoi(v) != 0;
++        }();
+         {
++            struct QJob {
++                const float* src;
++                uint8_t* dst;
++            };
++            QJob xjobs[kWin * kPicks];
++            int nx = 0;
+             bool done[kWin] = {};
+             for (const Ent& en : ents)
+                 for (int i = 0; i < en.n; ++i) {
+                     const int t = en.tok[i];
+                     if (t < kWin && done[t]) continue;
+                     if (t < kWin) done[t] = true;
+-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
++                    xjobs[nx++] = {x + (size_t) t * ldx, x_act(en, i)};
++                }
++            if (par_aux && !pools.empty() && pools[0]->size() > 1 && nx > 0) {
++                const int splits = (E % 1024 == 0 && fm.act_bytes % 4 == 0) ? 4 : 1;
++                if (nx * splits > 1) {
++                    const int sub_k = E / splits;
++                    const size_t sub_b = fm.act_bytes / (size_t) splits;
++                    pools[0]->run(nx * splits, [&](int j) {
++                        const int qi = j / splits, s = j % splits;
++                        gg::iq_cpu_quant(fm.gu_act, xjobs[qi].src + (size_t) s * sub_k, sub_k,
++                                         xjobs[qi].dst + (size_t) s * sub_b);
++                    });
++                } else {
++                    gg::iq_cpu_quant(fm.gu_act, xjobs[0].src, E, xjobs[0].dst);
+                 }
++            } else {
++                for (int q = 0; q < nx; ++q) gg::iq_cpu_quant(fm.gu_act, xjobs[q].src, E, xjobs[q].dst);
++            }
+         }
+         std::function<void(int)> f[4];
+         for (int X = 0; X < NH; ++X)
+@@ -11884,14 +12111,45 @@
+                 }
+                 // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
+                 // block size of the type)
+-                gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, X), ent_part(l, en, 1, X), ap, en.n, hp,
+-                                   r0 - X * FFh, r1 - X * FFh, lim);
++                // [Gemini] P3: on the fast path at nt >= q4_iq1m_min_nt, use the q4_iq1m variant in RAM if available
++                const uint8_t* q4g = en.n >= q4_iq1m_min_nt ? q4_iq1m_ent_part(l, en, 0, X) : nullptr;
++                const uint8_t* q4u = q4g != nullptr ? q4_iq1m_ent_part(l, en, 1, X) : nullptr;
++                if (q4g != nullptr && q4u != nullptr)
++                    gg::iq_cpu_q4_iq1m_gate_up(fm, q4g, q4u, ap, en.n, hp, r0 - X * FFh, r1 - X * FFh, lim);
++                else
++                    gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, X), ent_part(l, en, 1, X), ap, en.n, hp,
++                                       r0 - X * FFh, r1 - X * FFh, lim);
+             };
+         run_nodes(ne * GB, f);
+-        for (const Ent& en : ents)
+-            for (int i = 0; i < en.n; ++i)
+-                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
+-                                 aq + (size_t) (kWin + en.slot0 + i) * E * 4);
++        {
++            // [Gemini] P4: parallel Q8_K quantization of the intermediate activations h on pools[0] (bit-identical)
++            int hslots[kWin * kPicks];
++            int nh = 0;
++            for (const Ent& en : ents)
++                for (int i = 0; i < en.n; ++i) hslots[nh++] = en.slot0 + i;
++            if (par_aux && !pools.empty() && pools[0]->size() > 1 && nh > 0) {
++                const int splits = (nh <= 6 && FF % 768 == 0 && fm.h_bytes % 3 == 0) ? 3 : 1;
++                if (nh * splits > 1) {
++                    const int sub_k = FF / splits;
++                    const size_t sub_b = fm.h_bytes / (size_t) splits;
++                    pools[0]->run(nh * splits, [&](int j) {
++                        const int sl = hslots[j / splits], s = j % splits;
++                        gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF + (size_t) s * sub_k, sub_k,
++                                         aq + (size_t) (kWin + sl) * E * 4 + (size_t) s * sub_b);
++                    });
++                } else {
++                    const int sl = hslots[0];
++                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF,
++                                     aq + (size_t) (kWin + sl) * E * 4);
++                }
++            } else {
++                for (int q = 0; q < nh; ++q) {
++                    const int sl = hslots[q];
++                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF,
++                                     aq + (size_t) (kWin + sl) * E * 4);
++                }
++            }
++        }
+         for (int X = 0; X < NH; ++X)
+             f[X] = [&, X](int j) {
+                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+@@ -11902,7 +12160,12 @@
+                     hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                     yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
+                 }
+-                gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
++                // [Gemini] P3: on the fast path at nt >= q4_iq1m_min_nt, use the q4_iq1m variant in RAM if available
++                const uint8_t* q4d = en.n >= q4_iq1m_min_nt ? q4_iq1m_ent_part(l, en, 2, X) : nullptr;
++                if (q4d != nullptr)
++                    gg::iq_cpu_q4_iq1m_down(fm, q4d, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
++                else
++                    gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+             };
+         run_nodes(ne * DB, f);
+     }
+@@ -12003,6 +12266,11 @@
+                     yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
+                 }
+                 if (mx_gu) {
++                    // [Gemini] P3: on the fast path at nt >= q4_iq1m_min_nt, use the q4_iq1m variant in RAM if available
++                const uint8_t* q4d = en.n >= q4_iq1m_min_nt ? q4_iq1m_ent_part(l, en, 2, X) : nullptr;
++                if (q4d != nullptr)
++                    gg::iq_cpu_q4_iq1m_down(fm, q4d, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
++                else
+                     gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                     return;
+                 }
+@@ -13039,6 +13307,7 @@
+                     ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) c.in * l.mx_stride[r] + (uint64_t) X * nb, nb,
+                                     ram_part[(size_t) c.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r]);
+             }
++            if (ok) q4_iq1m_convert_slot(l, c.slot);
+             c.ok = ok;
+             std::lock_guard<std::mutex> lk(cs_mu);
+             cs_ready.push_back(c);
+@@ -16554,18 +16823,86 @@
+                             }
+                         }
+                     }
+-                    for (int t = 0; !own && t < T; ++t) {
+-                        bool any = false;
+-                        for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
+-                        if (!any) continue;
+-                        float* o = rp.part[t];
+-                        for (int e = 0; e < D; ++e) o[e] = 0.0f;
+-                        for (int sl = 0; sl < nslots; ++sl) {
+-                            if (tok_of[sl] != t) continue;
+-                            const float* y = c_yd.data() + (size_t) sl * D;
+-                            for (int e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
++                    // [Gemini] P4: parallel weighted reduction on local NUMA nodes (same order over sl -> bit-identical)
++                    static const bool par_aux_red = [] {
++                        const char* v = ds4_env("DS4_PAR_AUX");
++                        return v == nullptr || std::atoi(v) != 0;
++                    }();
++                    if (!own) {
++                        if (par_aux_red && !pools.empty() && pools[0]->size() > 1 && D >= 512) {
++                            int act_t[kWin], act_n = 0;
++                            int t_sl[kWin][kWin * kPicks], t_cnt[kWin] = {};
++                            float t_w[kWin][kWin * kPicks];
++                            for (int sl = 0; sl < nslots; ++sl) {
++                                const int t = tok_of[sl];
++                                const int k = t_cnt[t]++;
++                                t_sl[t][k] = sl;
++                                t_w[t][k] = wv[sl];
++                            }
++                            for (int t = 0; t < T; ++t)
++                                if (t_cnt[t] > 0) {
++                                    act_t[act_n++] = t;
++                                    rp.cpu[t] = 1;
++                                }
++                            if (act_n > 0) {
++                                constexpr int kChunk = 256;
++                                const bool split_numa = NH > 1 && D % NH == 0;
++                                const int Dh = split_numa ? (D / NH) : D;
++                                const int nch = (Dh + kChunk - 1) / kChunk;
++                                if (split_numa) {
++                                    std::function<void(int)> rf[4];
++                                    for (int X = 0; X < NH; ++X)
++                                        rf[X] = [&, X](int j) {
++                                            const int t = act_t[j / nch];
++                                            const int c = j % nch;
++                                            const int e0 = X * Dh + c * kChunk;
++                                            const int e1 = std::min(X * Dh + Dh, e0 + kChunk);
++                                            const int len = e1 - e0;
++                                            const int cnt = t_cnt[t];
++                                            float tmp[kChunk];
++                                            for (int i = 0; i < len; ++i) tmp[i] = 0.0f;
++                                            for (int k = 0; k < cnt; ++k) {
++                                                const float w = t_w[t][k];
++                                                const float* y = c_yd.data() + (size_t) t_sl[t][k] * D + e0;
++                                                for (int i = 0; i < len; ++i) tmp[i] += w * y[i];
++                                            }
++                                            std::memcpy(rp.part[t] + e0, tmp, (size_t) len * sizeof(float));
++                                        };
++                                    run_nodes(act_n * nch, rf);
++                                } else {
++                                    pools[0]->run(act_n * nch, [&](int j) {
++                                        const int t = act_t[j / nch];
++                                        const int c = j % nch;
++                                        const int e0 = c * kChunk;
++                                        const int e1 = std::min(D, e0 + kChunk);
++                                        const int len = e1 - e0;
++                                        const int cnt = t_cnt[t];
++                                        float tmp[kChunk];
++                                        for (int i = 0; i < len; ++i) tmp[i] = 0.0f;
++                                        for (int k = 0; k < cnt; ++k) {
++                                            const float w = t_w[t][k];
++                                            const float* y = c_yd.data() + (size_t) t_sl[t][k] * D + e0;
++                                            for (int i = 0; i < len; ++i) tmp[i] += w * y[i];
++                                        }
++                                        std::memcpy(rp.part[t] + e0, tmp, (size_t) len * sizeof(float));
++                                    });
++                                }
++                            }
++                        } else {
++                            for (int t = 0; t < T; ++t) {
++                                bool any = false;
++                                for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
++                                if (!any) continue;
++                                float* o = rp.part[t];
++                                for (int e = 0; e < D; ++e) o[e] = 0.0f;
++                                for (int sl = 0; sl < nslots; ++sl) {
++                                    if (tok_of[sl] != t) continue;
++                                    const float* y = c_yd.data() + (size_t) sl * D;
++                                    for (int e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
++                                }
++                                rp.cpu[t] = 1;
++                            }
+                         }
+-                        rp.cpu[t] = 1;
+                     }
+                     st.cpu_ms += now_ms() - tc;
+                     st.cpu_experts += nslots;

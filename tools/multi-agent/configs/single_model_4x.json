@@ -1,0 +1,25 @@
+{
+  "name": "qwen4-35b-single-model-4x",
+  "mode": "swarm",
+  "max_rounds": 3,
+  "worker_max_turns": 20,
+  "leader_max_turns": 20,
+  "single_max_turns": 60,
+  "shell_timeout_s": 30,
+  "request_timeout_s": 600,
+  "leader": {
+    "base_url": "http://127.0.0.1:8091/v1",
+    "model": "qwen4-35b-a3b-abl",
+    "api_key": "local",
+    "temperature": 0.0,
+    "max_tokens": 4096
+  },
+  "workers": {
+    "count": 4,
+    "base_url": "http://127.0.0.1:8091/v1",
+    "model": "qwen4-35b-a3b-abl",
+    "api_key": "local",
+    "temperature": 0.0,
+    "max_tokens": 4096
+  }
+}

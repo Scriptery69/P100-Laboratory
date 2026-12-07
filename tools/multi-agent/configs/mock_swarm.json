@@ -1,0 +1,25 @@
+{
+  "name": "mock-e2e-two-endpoints",
+  "mode": "swarm",
+  "max_rounds": 3,
+  "worker_max_turns": 10,
+  "leader_max_turns": 10,
+  "single_max_turns": 25,
+  "shell_timeout_s": 15,
+  "request_timeout_s": 30,
+  "leader": {
+    "base_url": "http://127.0.0.1:18090/v1",
+    "model": "mock-leader-125b",
+    "api_key": "mock",
+    "temperature": 0.0,
+    "max_tokens": 4096
+  },
+  "workers": {
+    "count": 4,
+    "base_url": "http://127.0.0.1:18091/v1",
+    "model": "mock-worker-35b",
+    "api_key": "mock",
+    "temperature": 0.0,
+    "max_tokens": 4096
+  }
+}

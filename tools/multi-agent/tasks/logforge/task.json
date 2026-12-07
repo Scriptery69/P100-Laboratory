@@ -1,0 +1,8 @@
+{
+  "name": "logforge",
+  "title": "LogForge — Multi-format Log Analyzer & Incident Report CLI",
+  "spec": "SPEC.md",
+  "starter_dir": "starter",
+  "public_test_cmd": "python3 public_smoke_test.py",
+  "hidden_tests_dir": "hidden_tests"
+}

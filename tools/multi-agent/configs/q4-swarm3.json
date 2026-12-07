@@ -1,0 +1,25 @@
+{
+ "name": "q4-swarm3",
+ "mode": "swarm",
+ "max_rounds": 3,
+ "worker_max_turns": 40,
+ "leader_max_turns": 30,
+ "single_max_turns": 120,
+ "shell_timeout_s": 30,
+ "request_timeout_s": 600,
+ "leader": {
+  "base_url": "http://127.0.0.1:8091/v1",
+  "model": "qwen4-35b-a3b-abl",
+  "api_key": "local",
+  "temperature": 0.0,
+  "max_tokens": 16384
+ },
+ "workers": {
+  "count": 3,
+  "base_url": "http://127.0.0.1:8091/v1",
+  "model": "qwen4-35b-a3b-abl",
+  "api_key": "local",
+  "temperature": 0.0,
+  "max_tokens": 16384
+ }
+}

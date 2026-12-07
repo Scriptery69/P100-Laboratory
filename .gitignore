@@ -1,0 +1,14 @@
+# [Claude] keep logs, model files, run outputs and caches out of the repository
+__pycache__/
+*.pyc
+*.log
+logs/
+runs/
+*.gguf
+*.bin
+*.out.txt
+rez*.jsonl
+tune.jsonl
+filltest.jsonl
+ab-results.jsonl
+.venv/

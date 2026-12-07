@@ -1,0 +1,37 @@
+{
+ "exe": "$LAB/engines/deepseek-opt/build/maya-ds4",
+ "args": [
+  "--pack",
+  "$MODELS/DeepSeek-V4.1-Flash-1017-IQ2_XXS/maya-ds4",
+  "--max-context",
+  "1048576",
+  "--tp",
+  "4",
+  "--vision",
+  "on",
+  "--dspark",
+  "on"
+ ],
+ "cwd": "$LAB/engines/deepseek-opt",
+ "tokenizer": "$MODELS/DeepSeek-V4.1-Flash-1017-IQ2_XXS/maya-ds4/tokenizer",
+ "model_name": "deepseek-v4.1-flash-1017",
+ "gpu": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "port": 8082,
+ "host": "127.0.0.1",
+ "log": "$LAB/logs/deepseek.log",
+ "env": {
+  "MAYA_DS4_TP_GGUF_UNEVEN": "1",
+  "MAYA_DS4_MOE_LATE_PART": "1",
+  "MAYA_DS4_ATTN_PF": "1",
+  "MAYA_DS4_LATE_POST": "1",
+  "DS4_ATTN_SLAB_MB": "8",
+  "DS4_W16_MB": "16",
+  "MAYA_DS4_DRAFT_VRAM": "80,55,30",
+  "DS4_LANE_CAL": "$LAB/engines/deepseek-opt/lane-times.txt"
+ }
+}

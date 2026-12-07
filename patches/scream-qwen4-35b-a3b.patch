@@ -1,0 +1,1691 @@
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+--- a/engine/CMakeLists.txt	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/CMakeLists.txt	2026-12-05 01:23:22.413399501 +0200
+@@ -132,6 +132,12 @@
+   find_package(Threads REQUIRED)
+   find_package(CUDAToolkit REQUIRED)
+   target_link_libraries(${_t} PRIVATE CUDA::cublas CUDA::cuda_driver Threads::Threads)
++  # [Claude] DFlash2: -DFNX_DF2_DIR=<claude/dflash2-p100/df2> links its libdf2.a and turns the drafter on (FNX_DF2_PACK at run time)
++  if(FNX_DF2_DIR)
++    target_include_directories(${_t} PRIVATE ${FNX_DF2_DIR})
++    target_compile_definitions(${_t} PRIVATE FNX_DF2=1)
++    target_link_libraries(${_t} PRIVATE ${FNX_DF2_DIR}/libdf2.a)
++  endif()
+   # libcudart shared: every runtime call the binary can make is then visible to `nm -D --undefined-only` (the no-peer test reads it)
+   set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+ endforeach()
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/dense.cuh b/engine/src/dense.cuh
+--- a/engine/src/dense.cuh	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/dense.cuh	2026-12-05 04:51:34.806871535 +0200
+@@ -82,19 +82,14 @@
+     constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int row0 = bx * Q8S_ROWS + warp * Q8S_R, nb = cols / 32;
+-    // each of the warp's rows: its segment's weights at the row's place in it
+-    const int8_t* qr[Q8S_R];
+-    const uint16_t* dr[Q8S_R];
+-    if constexpr (SEG) {
+-#pragma unroll
+-        for (int r = 0; r < Q8S_R; ++r) {
+-            const int row = min(row0 + r, rows - 1), s = q8s_seg(g, row), lr = row - q8s_pick(s, 0, g.end[0], g.end[1]);
+-            qr[r] = q8s_pick(s, g.q[0], g.q[1], g.q[2]) + (size_t) lr * cols;
+-            dr[r] = q8s_pick(s, g.d[0], g.d[1], g.d[2]) + (size_t) lr * nb;
+-        }
+-    }
+-    auto wq = [&](int r) { return SEG ? qr[r] : g.q[0] + (size_t) min(row0 + r, rows - 1) * cols; };
+-    auto wd = [&](int r) { return SEG ? dr[r] : g.d[0] + (size_t) min(row0 + r, rows - 1) * nb; };
++    // [Gemini] For 4-aligned segments (wq/wk/wv are multiples of 256), one base pointer pair per warp avoids 16 pointer regs
++    if constexpr (SEG) if (row0 >= rows) return;
++    const int seg_s = SEG ? q8s_seg(g, row0) : 0;
++    const int seg_lr0 = SEG ? row0 - q8s_pick(seg_s, 0, g.end[0], g.end[1]) : 0;
++    const int8_t* seg_q0 = SEG ? q8s_pick(seg_s, g.q[0], g.q[1], g.q[2]) + (size_t) seg_lr0 * cols : nullptr;
++    const uint16_t* seg_d0 = SEG ? q8s_pick(seg_s, g.d[0], g.d[1], g.d[2]) + (size_t) seg_lr0 * nb : nullptr;
++    auto wq = [&](int r) { return SEG ? seg_q0 + (size_t) r * cols : g.q[0] + (size_t) min(row0 + r, rows - 1) * cols; };
++    auto wd = [&](int r) { return SEG ? seg_d0 + (size_t) r * nb : g.d[0] + (size_t) min(row0 + r, rows - 1) * nb; };
+     float acc[Q8S_R][T];
+ #pragma unroll
+     for (int r = 0; r < Q8S_R; ++r)
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/engine.cu b/engine/src/engine.cu
+--- a/engine/src/engine.cu	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/engine.cu	2026-12-05 13:00:52.650833637 +0200
+@@ -112,6 +112,10 @@
+                  dir.c_str(), first, last, steered);
+ }
+ 
++// [Claude] DFlash2 taps (defined beside enqueue; prefill.cu uses them too)
++const std::vector<int>& df2_slots();
++int df2_count();
++
+ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     // FNX_DD_SYNC=1 (debugging, the Qwen4-35B port): windows run unrecorded with a sync of card 0 before every per-layer dump point
+     // (dump_dev), the dumps themselves dropped: a kernel fault then names the stage and layer it came before
+@@ -239,6 +243,8 @@
+             ck(cudaMemcpy(b->cvec, cvec_.dir.data(), (size_t) NL * N * sizeof(float), cudaMemcpyHostToDevice), "cvec");
+         }
+         b->mixed = dalloc<float>((size_t) MAXT * N);
++        if (c == 0 && df2_count() > 0) b->df2_taps = dalloc<float>((size_t) MAXT * df2_count() * N);   // [Claude] DFlash2
++        if (c == 0 && df2_count() > 0) df2_ring_ = dalloc<float>((size_t) DF2_RING * df2_count() * N), df2_rpos_.assign(DF2_RING, -1);
+         b->bo_a = dalloc<float>((size_t) MAXT * N);
+         b->bo_f = dalloc<float>((size_t) MAXT * N);
+         b->inj_a = dalloc<float>(MAXT * HC);
+@@ -1700,9 +1706,9 @@
+     }
+     prof_mark(b, PK_ATT);
+     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
+-    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
++    // [Gemini] Fused quantize_q8_1 inside attn merge into b.xq
++    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.xq);
+     prof_mark(b, PK_WO);
+-    quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+     dense(L.wo, b.xq, b.bo_a, b, T);
+ }
+ 
+@@ -1746,7 +1752,10 @@
+         swiglu_stacked_q8_1(b.sh_gu, b.sh_hq, ffs, T, b.st2);
+         q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st2);
+         // FNX_PREFETCH: the next layer's router on this FFN input and its top 10 a row, beside the shared expert
+-        if (const int nl = (int) (&L - w.L.data()) + 1; prefetch_ && T >= prefetch_min_t_ && nl > 0 && nl < NL) {
++        // [Codex] No DMA requests when the arena already holds all experts on the card.
++        static const bool skip_resident_prefetch = env_int("FNX_CODEX_SKIP_RESIDENT_PREFETCH", FNX_Q35 && FNX_ARCH == 60 && NCARD == 4) != 0;
++        if (const int nl = (int) (&L - w.L.data()) + 1;
++            prefetch_ && (!skip_resident_prefetch || cache_live()) && T >= prefetch_min_t_ && nl > 0 && nl < NL) {
+             gemv_bf16(w.L[(size_t) nl].router, b.mixed, b.pf_logits, NEXP, N, T, b.st2);
+             expert_mask_logits(b.pf_logits, T, NEXP, b.ekeep ? b.ekeep + (size_t) nl * (NEXP / 32) : nullptr, b.st2);   // FNX_EXPERT_MASK
+             probe_guess(b.pf_logits, T, b.pf_guess, b.st2);
+@@ -1958,6 +1967,57 @@
+     ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+ }
+ 
++// [Claude] DFlash2 taps: FNX_DF2_TAPS="20,24,28,32,36" (0-based layers whose block input, b.mixed after the hc read, the drafter reads;
++// Qwen4's DFlash2 taps [19,23,...] are the next layer's input). Read once; slot[l] = tap index or -1.
++const std::vector<int>& df2_slots() {
++    static const std::vector<int> v = [] {
++        std::vector<int> r(NL, -1);
++        if (const char* e = std::getenv("FNX_DF2_TAPS")) {
++            int i = 0;
++            for (const char* q = e; *q;) {
++                char* end = nullptr;
++                const long l = std::strtol(q, &end, 10);
++                if (end == q || l < 0 || l >= NL) throw std::runtime_error(std::string("FNX_DF2_TAPS: bad layer list ") + e);
++                r[(size_t) l] = i++;
++                q = *end == ',' ? end + 1 : end;
++            }
++        }
++        return r;
++    }();
++    return v;
++}
++int df2_count() {
++    static const int n = [] { int k = 0; for (int x : df2_slots()) k += x >= 0; return k; }();
++    return n;
++}
++const float* Engine::df2_taps() const { return cb_.empty() ? nullptr : cb_[0]->df2_taps; }
++int Engine::df2_ntaps() const { return df2_count(); }
++int Engine::df2_dev() const { return cb_.empty() ? -1 : cb_[0]->dev; }
++int Engine::df2_ring_from(int P) const {
++    if (!df2_ring_ || P <= 0) return P;
++    int q = P;
++    while (q > 0 && P - q < DF2_RING && df2_rpos_[(size_t) ((q - 1) % DF2_RING)] == q - 1) --q;
++    return q;
++}
++void Engine::df2_ring_put(const float* src, size_t src_pitch, size_t width, size_t dst_off, int pos0, int T, cudaStream_t s) {
++    if (!df2_ring_ || T <= 0) return;
++    if (T > DF2_RING) src += (size_t) (T - DF2_RING) * src_pitch / sizeof(float), pos0 += T - DF2_RING, T = DF2_RING;
++    const size_t pitch = (size_t) df2_count() * N * sizeof(float);
++    for (int done = 0; done < T;) {
++        const int at = (pos0 + done) % DF2_RING, n = std::min(T - done, DF2_RING - at);
++        ck(cudaMemcpy2DAsync(df2_ring_ + (size_t) at * df2_count() * N + dst_off, pitch, src + (size_t) done * src_pitch / sizeof(float), src_pitch,
++                             width, (size_t) n, cudaMemcpyDeviceToDevice, s), "df2 ring");
++        for (int i = 0; i < n; ++i) df2_rpos_[(size_t) (at + i)] = pos0 + done + i;
++        done += n;
++    }
++}
++void Engine::df2_ring_window(int p0, int T) {
++    if (!df2_ring_) return;
++    ck(cudaSetDevice(cb_[0]->dev), "set");
++    const size_t row = (size_t) df2_count() * N * sizeof(float);
++    df2_ring_put(cb_[0]->df2_taps, row, row, 0, p0, T, cb_[0]->st);
++}
++
+ // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
+ void Engine::enqueue(int T, bool dumps) {
+     prof_begin(dumps ? 0 : T);
+@@ -2001,11 +2061,16 @@
+             }
+             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
++            if (b.df2_taps && df2_slots()[(size_t) l] >= 0) {   // [Claude] DFlash2: this layer's block input, row t -> taps[t][slot]
++                const size_t row = (size_t) N * sizeof(float);
++                ck(cudaMemcpy2DAsync(b.df2_taps + (size_t) df2_slots()[(size_t) l] * N, row * df2_count(), b.mixed, row, row, (size_t) T,
++                                     cudaMemcpyDeviceToDevice, b.st), "df2 tap");
++            }
+             if (!is_attn(l)) {
+                 prof_mark(b, PK_QKVZ);
+                 const int nv = w.nv(), ch = w.conv_ch();
+-                // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
+-                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
++                // [Gemini] Qwen4-35B-A3B has qkvz n_out=3072 (<4096); fuse ab beside qkvz in one launch from 2048 rows
++                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 2048 && L.qkvz.n_out < 8192) {
+                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                 } else {
+                     ck(cudaEventRecord(b.fork, b.st), "fork");
+@@ -2086,8 +2151,13 @@
+                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+             if (!is_attn(l)) {
+                 const int nv = w.nv();
+-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+-                dense(L.qkvz, b.xq, b.qkvz, b, T);
++                // [Gemini] Fuse ab+qkvz in enqueue_batch when n_out in [2048, 8192)
++                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 2048 && L.qkvz.n_out < 8192) {
++                    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
++                } else {
++                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
++                    dense(L.qkvz, b.xq, b.qkvz, b, T);
++                }
+                 float** rec = b.lane_gdn[(size_t) T];
+                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
+                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
+@@ -2172,8 +2242,13 @@
+                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+             if (!is_attn(l)) {
+                 const int nv = w.nv();
+-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+-                dense(L.qkvz, b.xq, b.qkvz, b, T);
++                // [Gemini] Fuse ab+qkvz in enqueue_batch when n_out in [2048, 8192)
++                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 2048 && L.qkvz.n_out < 8192) {
++                    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
++                } else {
++                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
++                    dense(L.qkvz, b.xq, b.qkvz, b, T);
++                }
+                 float** rec = b.lane_gdn[(size_t) T];
+                 for (const RowGroup& g : sg.groups) {
+                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/engine.hpp b/engine/src/engine.hpp
+--- a/engine/src/engine.hpp	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/engine.hpp	2026-12-05 13:00:52.651527094 +0200
+@@ -185,6 +185,18 @@
+     int pos() const { return pos_; }
+     // memo (memo_patch.py): the next window's row 0 copies position s (a lookup window; -1: none), and the counts since the last report
+     void memo_src(int s) { memo_src_ = s; }
++    // [Claude] DFlash2: the last window's tap rows on card 0 ([T][df2_ntaps()][N] floats, device) and their count (0: FNX_DF2_TAPS unset)
++    const float* df2_taps() const;
++    int df2_ntaps() const;
++    int df2_dev() const;
++    void df2_embed(int tok, float* out) const { embed_token(tok, -1, out); }   // [Claude] DFlash2: the anchor's embedding (host, N)
++    // [Claude] DFlash2 prompt ring: the taps of the last DF2_RING positions (card 0, [DF2_RING][taps][N] by pos % DF2_RING), filled by the prompt
++    // passes and by df2_ring_window (a window's rows after its verify); df2_ring_from(P): the first position of the run that ends at P - 1
++    static constexpr int DF2_RING = 2048;
++    const float* df2_ring() const { return df2_ring_; }
++    int df2_ring_from(int P) const;
++    void df2_ring_window(int p0, int T);   // the last window's taps (df2_taps) for positions p0 .. p0 + T - 1
++    void df2_ring_put(const float* src, size_t src_pitch, size_t width, size_t dst_off, int pos0, int T, cudaStream_t s);
+     void noc_report();
+     int max_ctx() const { return max_ctx_; }
+     const std::vector<int>& history() const { return history_; }   // the tokens at positions 0 .. pos() - 1
+@@ -416,6 +428,8 @@
+     int* memo_tok_ = nullptr;
+     int memo_cap_ = 0;
+     int memo_src_ = -1;
++    float* df2_ring_ = nullptr;          // [Claude] DFlash2 prompt ring (card 0)
++    std::vector<int> df2_rpos_;           // the position each ring row holds (-1: none)
+     int* memo_h_ = nullptr;                  // the window's guesses, built on the host ([NL][MAXT][TOPK] + 1)
+     unsigned long long* memo_stat_ = nullptr;   // mapped, card 0's k_memo_stat counts
+     void memo_tags(int pos, const int* tokens, int n);
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/engine_impl.hpp b/engine/src/engine_impl.hpp
+--- a/engine/src/engine_impl.hpp	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/engine_impl.hpp	2026-12-05 01:17:06.751756158 +0200
+@@ -37,6 +37,7 @@
+     void* cpux = nullptr;             // FNX_CPU_EXPERTS: the card's host thread and pool that compute them instead (p100_cpu.cuh)
+     cudaEvent_t fork2 = nullptr, join2 = nullptr;
+     float *R, *mixed, *bo_a, *bo_f, *inj_a, *inj_f, *hcs;
++    float* df2_taps = nullptr;        // [Claude] DFlash2: card 0 only, [MAXT][taps][N] block-input rows of FNX_DF2_TAPS' layers
+     float* cvec = nullptr;            // FNX_CVEC: NL x N directions (Engine::cvec_), null without a vector
+     void* xq;   // q8_1 rows
+     float *qkvz, *ab;
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/gdn_core.cuh b/engine/src/gdn_core.cuh
+--- a/engine/src/gdn_core.cuh	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/gdn_core.cuh	2026-12-05 12:04:06.724180048 +0200
+@@ -14,9 +14,10 @@
+ // the history the window leaves when only its first n rows are kept (variant n - 1, for n < T).
+ namespace {
+ 
++// [Gemini] GDN_Q=4 (exact + fastest), padded xs[2][T][32][5], vectorized convw, optional SPLIT_NORM
+ constexpr int GDN_Q = 4, GDN_QC = HS / GDN_Q, GDN_THREADS = GDN_QC * 4;
+ 
+-template <int T>
++template <int T, bool SPLIT_NORM = false>
+ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restrict__ qkvz, const float* __restrict__ ab,
+                                                          float* __restrict__ hist, const float* __restrict__ convw,
+                                                          const float* __restrict__ dt, const float* __restrict__ a,
+@@ -26,7 +27,7 @@
+                                                          float* __restrict__ hsnap, int nk, int nv, const int* __restrict__ vmap,
+                                                          float eps,
+                                                          int8_t* __restrict__ tq, float* __restrict__ td,
+-                                                         float* __restrict__ y32, GdnLanes gl) {
++                                                         float* __restrict__ y32, GdnLanes gl, bool stream_snap = false) {
+     const int lv = blockIdx.x / GDN_Q, qq = blockIdx.x % GDN_Q, vm = vmap[lv], kh = vm & 255, s0 = vm >> 8, tid = threadIdx.x;
+     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
+     // with lanes: blockIdx.y is a lane's segment of T rows from window row r0 (row0 null: one row, r0 = the segment), on
+@@ -54,16 +55,15 @@
+     float* o_all = scratch + (size_t) r0 * nv * HS;
+     float* sq_all = scratch + (size_t) MAXT * nv * HS + (size_t) r0 * GDN_Q;
+     unsigned* counters = (unsigned*) (scratch + (size_t) MAXT * nv * HS + (size_t) nv * MAXT * GDN_Q) + (size_t) r0 * nv;
+-    // q, k after conv, silu and the L2 norm; element i at [i % 32][i / 32] (row r of part p: [r][p])
+-    __shared__ float xs[2][T][32][4];
++    // q, k after conv, silu and the L2 norm; element i at [i % 32][i / 32] (padded last dim to avoid 4-way bank conflicts)
++    __shared__ float xs[2][T][32][5];
+     __shared__ float vs[T][GDN_QC];        // this block's v columns after conv and silu
+     __shared__ float red[GDN_THREADS / 32][2 * T];
+     __shared__ float gates[T][2];          // per row: the decay exp(softplus(alpha + dt) * a), beta = sigmoid(b)
+     if (tid < T) {
+         const float* abt = ab + (size_t) tid * 2 * nv;
+         const float x = abt[lv] + dt[lv];
+-#if FNX_27B   // the decay through double, as gdn_prompt's (gch_exp): __expf's error grows with |x| and compounds in the
+-              // state row after row (the 27B's edit1 read through windows: KL 1.1e-6 against llama.cpp, the bar 1.5e-7)
++#if FNX_27B
+         gates[tid][0] = (float) exp((double) ((x > 20.0f ? x : (float) log1p(exp((double) x))) * a[lv]));
+ #else
+         gates[tid][0] = __expf((x > 20.0f ? x : log1pf(__expf(x))) * a[lv]);
+@@ -80,10 +80,10 @@
+         for (int k = 0; k < 3; ++k) win[k] = hin[k * ch + c];
+ #pragma unroll
+         for (int t = 0; t < T; ++t) win[3 + t] = qkvz[(size_t) t * row_stride + c];
+-        const float w0 = convw[c * 4], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
++        const float4 cw = *reinterpret_cast<const float4*>(convw + c * 4);
+ #pragma unroll
+         for (int t = 0; t < T; ++t) {
+-            const float x = w0 * win[t] + w1 * win[t + 1] + w2 * win[t + 2] + w3 * win[t + 3];
++            const float x = cw.x * win[t] + cw.y * win[t + 1] + cw.z * win[t + 2] + cw.w * win[t + 3];
+             const float y = x / (1.0f + __expf(-x));
+             if (part < 2) xs[part][t][i % 32][i / 32] = y;
+             else vs[t][i] = y;
+@@ -172,7 +172,10 @@
+         if (t < T - 1) {
+             float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
+ #pragma unroll
+-            for (int r = 0; r < 32; ++r) sp[(size_t) r * HS] = s[r];
++            for (int r = 0; r < 32; ++r) {
++                if (stream_snap) __stcs(sp + (size_t) r * HS, s[r]);
++                else sp[(size_t) r * HS] = s[r];
++            }
+         }
+     }
+ #pragma unroll
+@@ -190,6 +193,7 @@
+         const float g1 = __shfl_sync(0xffffffffu, x, 8), g2 = __shfl_sync(0xffffffffu, x, 16), g3 = __shfl_sync(0xffffffffu, x, 24);
+         if (lane == 0) sq_all[((size_t) lv * MAXT + t) * GDN_Q + qq] = ((x + g1) + g2) + g3;
+     }
++    if constexpr (SPLIT_NORM) return;
+     // ---- the head's last block: gated RMS norm and q8_1 for all HS columns
+     __shared__ bool last;
+     __threadfence();
+@@ -204,7 +208,7 @@
+         const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
+         const float v = ((const volatile float*) o_all)[(size_t) t * nv * HS + lv * HS + c];
+         const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
+-#if FNX_27B   // the 27B gates with silu(z), Flash-Next with sigmoid(z)
++#if FNX_27B
+         const float xi = v * rsqrtf(ms + eps) * nw[c] * z / (1.0f + __expf(-z));
+ #else
+         const float xi = v * rsqrtf(ms + eps) * nw[c] / (1.0f + __expf(-z));
+@@ -224,4 +228,35 @@
+     if (tid == 0) counters[lv] = 0u;
+ }
+ 
++// [Gemini] Split gated RMS norm + q8_1 quantization after k_gdn_core<T, true> (no __threadfence or atomics)
++__global__ void __launch_bounds__(HS) k_gdn_norm_q8(const float* __restrict__ qkvz, const float* __restrict__ nw,
++                                                    const float* __restrict__ scratch, block_q8_1* __restrict__ yq,
++                                                    int nk, int nv, float eps, int8_t* __restrict__ tq,
++                                                    float* __restrict__ td, float* __restrict__ y32) {
++    const int lv = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, b = tid >> 5, lane = tid & 31;
++    const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
++    const float* o_all = scratch;
++    const float* sq_all = scratch + (size_t) MAXT * nv * HS;
++    const float* sqv = sq_all + ((size_t) lv * MAXT + t) * GDN_Q;
++    const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
++    const float v = o_all[(size_t) t * nv * HS + lv * HS + tid];
++    const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + tid];
++#if FNX_27B
++    const float xi = v * rsqrtf(ms + eps) * nw[tid] * z / (1.0f + __expf(-z));
++#else
++    const float xi = v * rsqrtf(ms + eps) * nw[tid] / (1.0f + __expf(-z));
++#endif
++    if (y32) y32[(size_t) t * nv * HS + lv * HS + tid] = xi;
++    const float amax = wmax(fabsf(xi)), sm = wsum(xi);
++    const float d = amax / 127.0f;
++    block_q8_1& q = yq[(size_t) t * (nv * HS / 32) + lv * 4 + b];
++    const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
++    q.qs[lane] = qv;
++    if (lane == 0) q.ds = make_half2(__float2half(d), __float2half(sm));
++    if (tq) {
++        tq[(size_t) t * nv * HS + lv * HS + b * 32 + lane] = qv;
++        if (lane == 0) td[(size_t) t * (nv * HS / 32) + lv * 4 + b] = __half2float(__float2half(d));
++    }
++}
++
+ }  // namespace
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/hc.cuh b/engine/src/hc.cuh
+--- a/engine/src/hc.cuh	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/hc.cuh	2026-12-05 13:00:52.653873996 +0200
+@@ -151,7 +151,36 @@
+ // vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
+ // T = 15)
+ // H16 (FNX_HC_F16): the dots' activations in f16, scaled per 32 to at most 1, and the weights made f16 (dot8h)
+-template <int T, bool ONE, bool WALK, bool H16>
++// [Codex] One warp writes one row of the slice, in the arithmetic order of the reference path.
++__device__ __forceinline__ void hc_finish_warp(const HcArgs& a, const float (&gates)[HC][H_UPC],
++                                               const float (&norm)[HC], int row, int b, int lane) {
++    const int dc = b * H_UPC + lane;
++    float g[HC];
++#pragma unroll
++    for (int cc = 0; cc < HC; ++cc) {
++        const size_t idx = (size_t) row * D + cc * N + dc;
++        const float rv = rprime(a, row, cc, dc);
++        if (a.bo) a.R[idx] = rv;
++        g[cc] = __fmul_rn(sigm(gates[cc][lane]), rv * a.w_norm[cc * N + dc] * norm[cc]);
++    }
++    const float xi = __fadd_rn(__fadd_rn(__fadd_rn(g[0], g[1]), g[2]), g[3]) / (float) HC;
++    const size_t idx = (size_t) row * N + dc;
++    a.mixed[idx] = xi;
++    if (a.q8) {
++        const float amax = wmax(fabsf(xi)), sm = wsum(xi);
++        const float dq = amax / 127.0f;
++        const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
++        block_q8_1& yq = a.q8[(size_t) row * (N / 32) + b];
++        yq.qs[lane] = qv;
++        if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
++        if (a.tq) {
++            a.tq[idx] = qv;
++            if (lane == 0) a.td[(size_t) row * (N / 32) + b] = __half2float(__float2half(dq));
++        }
++    }
++}
++
++template <int T, bool ONE, bool WALK, bool H16, bool DUAL_UP = false>
+ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
+     using Lq = typename std::conditional<H16, __half, int8_t>::type;
+     static_assert(sizeof(HcUp<T, H16>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
+@@ -165,6 +194,11 @@
+     auto& rs = up.rs;
+     auto& ms = up.ms;
+     auto& gs = up.gs;
++    // [Codex] For LR=256, two groups of 256 threads produce two slices of 32 columns each in the same wave.
++    constexpr int UP_LANES = DUAL_UP ? H_UB : H_TPRU;
++    constexpr int UP_THREADS = UP_LANES * H_UPC;
++    static_assert(!DUAL_UP || (LR == 256 && 2 * UP_THREADS < H_DT && T * 2 <= H_DT / 32));
++    __shared__ float gs_second[DUAL_UP ? T : 1][HC][DUAL_UP ? H_UPC : 1];
+     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+     const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
+     // ---------------- down, for each of the block's shares vb
+@@ -267,8 +301,11 @@
+     // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
+     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
+     // waits for them); a later share's load after the last share's up part
+-    const int uj = t % H_TPRU, udd = t / H_TPRU;
+-    const bool ulive = t < H_UPC * H_TPRU && uj < H_UB;
++    const int up_tid = DUAL_UP ? t % UP_THREADS : t;
++    const int up_bank = DUAL_UP ? t / UP_THREADS : 0;
++    const int uj = up_tid % UP_LANES, udd = up_tid / UP_LANES;
++    const bool owns_up = DUAL_UP ? up_bank < 2 && blockIdx.x + up_bank * grid < H_UPS : t < UP_THREADS;
++    const bool ulive = owns_up && uj < H_UB;
+     static_assert(H_UPC * H_TPRU < H_DT, "the block's last thread has no up lane (it runs the grid barrier)");
+     uint4 wq[HC][2] = {};
+     uint16_t wsh[HC] = {};
+@@ -283,7 +320,7 @@
+                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
+             }
+     };
+-    load_up(blockIdx.x);
++    load_up(blockIdx.x + up_bank * grid);
+     if ((a.up2 & 2) && ulive)
+         for (int v2 = (int) blockIdx.x + (int) grid; v2 < H_UPS; v2 += (int) grid)
+ #pragma unroll
+@@ -411,14 +448,28 @@
+ #pragma unroll
+         for (int cc = 0; cc < HC; ++cc) {
+ #pragma unroll
+-            for (int o = 1; o < H_TPRU; o <<= 1) acc[cc] += __shfl_xor_sync(0xffffffffu, acc[cc], o);
+-            if (t < H_UPC * H_TPRU && uj == 0) gs[k][cc][udd] = acc[cc];   // the sigmoid below, once per element on
+-        }                                                                      // every lane (here a warp issued it for 2)
++            for (int o = 1; o < UP_LANES; o <<= 1) acc[cc] += __shfl_xor_sync(0xffffffffu, acc[cc], o);
++            if (owns_up && uj == 0) {
++                if constexpr (DUAL_UP) {
++                    if (up_bank) gs_second[k][cc][udd] = acc[cc];
++                    else gs[k][cc][udd] = acc[cc];
++                } else gs[k][cc][udd] = acc[cc];
++            }
++        }
+     }
+     if ((a.up2 & 1) && vb + (int) grid < H_UPS) load_up(vb + (int) grid);   // the share's own scales are in wsc already
+     __syncthreads();
+     // item (k, c, col): this block's 32 columns of stream c, row k, coalesced along the columns
+     const int b = vb;
++    if constexpr (DUAL_UP) {
++        // [Codex] The first eight CTAs finish two slices of 32 columns each at the same time.
++        const int bank = (warp >= T);
++        const int slice = b + bank * grid;
++        const int row = warp - bank * T;
++        if (row < T && slice < H_UPS)
++            hc_finish_warp(a, bank ? gs_second[row] : gs[row], rs[row], row, slice, lane);
++        break;
++    }
+     for (int e = t; e < T * HC * H_UPC; e += H_DT) {
+         const int col = e % H_UPC, cc = (e / H_UPC) % HC, k = e / (H_UPC * HC), dc = b * H_UPC + col;
+         const float rv = rprime(a, k, cc, dc);
+@@ -429,7 +480,8 @@
+     for (int e = t; e < T * H_UPC; e += H_DT) {
+         const int col = e % H_UPC, k = e / H_UPC;
+         const float sum = (gs[k][0][col] + gs[k][1][col] + gs[k][2][col] + gs[k][3][col]) / (float) HC;
+-        a.mixed[(size_t) k * N + b * H_UPC + col] = sum;
++        const size_t idx = (size_t) k * N + b * H_UPC + col;
++        a.mixed[idx] = sum;
+         ms[k][col] = sum;
+     }
+     if (!a.q8) continue;
+@@ -452,8 +504,15 @@
+ }
+ 
+ // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
+-template <int T, bool H16> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
++template <int T, bool H16> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, bool dual) {
+     if constexpr (T <= 8) {
++        if constexpr (LR == 256 && FNX_ARCH == 60 && !H16) {
++            if (dual && grid == H_BLOCKS && a.up2 == 0) {  // [Codex]
++                if (one) k_hc<T, true, false, H16, true><<<grid, H_DT, 0, st>>>(a);
++                else k_hc<T, false, false, H16, true><<<grid, H_DT, 0, st>>>(a);
++                return;
++            }
++        }
+         if (one) {
+             if (grid < H_BLOCKS) k_hc<T, true, true, H16><<<grid, H_DT, 0, st>>>(a);
+             else k_hc<T, true, false, H16><<<grid, H_DT, 0, st>>>(a);
+@@ -463,9 +522,9 @@
+     if (grid < H_BLOCKS) k_hc<T, false, true, H16><<<grid, H_DT, 0, st>>>(a);
+     else k_hc<T, false, false, H16><<<grid, H_DT, 0, st>>>(a);
+ }
+-template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, bool h16) {
+-    if (h16) hc_launch<T, true>(a, st, one, grid);
+-    else hc_launch<T, false>(a, st, one, grid);
++template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, bool h16, bool dual = false) {
++    if (h16) hc_launch<T, true>(a, st, one, grid, false);
++    else hc_launch<T, false>(a, st, one, grid, dual);
+ }
+ 
+ }  // namespace
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/kernels.cu b/engine/src/kernels.cu
+--- a/engine/src/kernels.cu	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/kernels.cu	2026-12-05 13:00:52.648809052 +0200
+@@ -287,21 +287,22 @@
+     }
+ }
+ 
+-// k_gemv_f32<T, 4>'s block for `row`, in a block of Q8S_THREADS (warps past the four take no columns), the same sums
++// [Gemini] 2 rows per block (warps 0..3 row 2*bx, warps 4..7 row 2*bx+1) so all 8 warps stay busy
+ template <int T>
+-__device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows,
+-                                            int row) {
++__device__ __forceinline__ void gemv8_block(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows,
++                                            int bx) {
+     constexpr int WPR = 4, NC = N / 4 / (32 * WPR);
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-    __shared__ float red[T][WPR];
+-    if (warp < WPR) {
+-        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + warp * NC * 32;
++    const int sub = warp >> 2, wp = warp & 3, row = bx * 2 + sub;
++    __shared__ float red[2][T][WPR];
++    if (row < rows) {
++        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + wp * NC * 32;
+         float4 wv[NC];
+ #pragma unroll
+         for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+ #pragma unroll
+         for (int t = 0; t < T; ++t) {
+-            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + warp * NC * 32;
++            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + wp * NC * 32;
+             float a = 0.f;
+ #pragma unroll
+             for (int i = 0; i < NC; ++i) {
+@@ -309,26 +310,30 @@
+                 a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
+             }
+             a = wsum(a);
+-            if (lane == 0) red[t][warp] = a;
++            if (lane == 0) red[sub][t][wp] = a;
+         }
+     }
+     __syncthreads();
+-    if (threadIdx.x < T) {
+-        float v = 0.f;
++    if (warp < 2 && lane < T) {
++        const int r = bx * 2 + warp;
++        if (r < rows) {
++            float v = 0.f;
+ #pragma unroll
+-        for (int k = 0; k < WPR; ++k) v += red[threadIdx.x][k];
+-        y[(size_t) threadIdx.x * rows + row] = v;
++            for (int k = 0; k < WPR; ++k) v += red[warp][lane][k];
++            y[(size_t) lane * rows + r] = v;
++        }
+     }
+ }
+ 
+ // a Q8_0 matrix (q8s) and a small f32 one (gemv_f32's block-per-row case) in one launch instead of two streams: the
+-// f32 rows' blocks first (short; they start at once), then the q8s blocks
+-template <int T, int R, bool SPLIT>
++// f32 rows' blocks first (2 rows per block), then the q8s blocks (using q8s_x / q8s_tc)
++template <int T, int R, bool SPLIT, int X = q8s_x(T, R), int TC = q8s_tc(T, R)>
+ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                                        const int8_t* __restrict__ tq, const float* __restrict__ td, const float* __restrict__ W,
+                                                        const float* __restrict__ x, float* __restrict__ yf, int rf) {
+-    if ((int) blockIdx.x < rf) gemv4_block<T>(W, x, yf, rf, blockIdx.x);
+-    else q8s_block<T, R, SPLIT, false>(g, rows, cols, y, tq, td, blockIdx.x - rf);
++    const int rf_blocks = (rf + 1) / 2;
++    if ((int) blockIdx.x < rf_blocks) gemv8_block<T>(W, x, yf, rf, blockIdx.x);
++    else q8s_block<T, R, SPLIT, false, X, TC>(g, rows, cols, y, tq, td, blockIdx.x - rf_blocks);
+ }
+ 
+ // ---------------------------------------------------------------- hyper-connection read
+@@ -732,16 +737,15 @@
+     }
+ }
+ 
+-// The same merge in ONE hop (NCARD > 2): card g pushes its partial of chunk c into owner c's receive slot (slot (g - c - 1) mod NCARD, one per
+-// sender, the ring's NCARD - 1 slots), then merges the chunk it owns: its own partial and the senders' in card order 0 .. NCARD - 1.
+-// A hop on HIP costs a cross-card flag round trip (13-20 us); the ring's NCARD - 1 of them were most of the merge's 360 us on four cards.
+-__global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg, const float* part, float* out, int T,
++// [Gemini] Shared broadcast of m2/z2 (2 PCIe reads instead of 512) + optional fused q8_1 quantization
++__global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg, const float* part, float* out,
++                                                      block_q8_1* yq, int8_t* tq, float* td, int T,
+                                                       const unsigned* tagp, int call) {
+     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+     const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;
+     constexpr int W = HD + 2;
+     const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * W, set_sz = (NCARD - 1) * slot_sz;
+-    auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
++    auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };
+     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
+     auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+     auto put = [&](unsigned long long* p, float v) {
+@@ -757,30 +761,48 @@
+         }
+         return __uint_as_float((unsigned) w);
+     };
+-    for (int c = 0; c < NCARD; ++c) {   // push my partial of every other card's chunk to its owner
+-        if (c == g) continue;
++    for (int idx = 0; idx < NCARD - 1; ++idx) {
++        const int c = (g + 1 + idx) % NCARD;
+         unsigned long long* in_c = (unsigned long long*) r.peer_in[c] + (tag & 1) * set_sz;
+         const int sl = slot_of(g, c);
+         put(word(in_c, sl, i), mine(c, i));
+-        if (i == 0) {
+-            put(word(in_c, sl, HD), mine(c, HD));
+-            put(word(in_c, sl, HD + 1), mine(c, HD + 1));
+-        }
++        if (i == 0) put(word(in_c, sl, HD), mine(c, HD));
++        if (i == 1) put(word(in_c, sl, HD + 1), mine(c, HD + 1));
+     }
++    __shared__ float smz[2];
+     unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
+     float m = 0.f, z = 0.f, a = 0.f;
+-    for (int src = 0; src < NCARD; ++src) {   // merge in card order: the same on whichever card owns the chunk
++    for (int src = 0; src < NCARD; ++src) {
+         float m2, z2, a2;
+-        if (src == g) m2 = mine(g, HD), z2 = mine(g, HD + 1), a2 = mine(g, i);
+-        else {
++        if (src == g) {
++            m2 = mine(g, HD); z2 = mine(g, HD + 1); a2 = mine(g, i);
++        } else {
+             const int sl = slot_of(src, g);
+-            m2 = take(word(in, sl, HD)), z2 = take(word(in, sl, HD + 1)), a2 = take(word(in, sl, i));
++            if (i < 2) smz[i] = take(word(in, sl, HD + i));
++            __syncthreads();
++            m2 = smz[0]; z2 = smz[1];
++            a2 = take(word(in, sl, i));
++            __syncthreads();
+         }
+         if (src == 0) m = m2, z = z2, a = a2;
+         else att_merge(m, z, a, m2, z2, a2);
+     }
+     const int hg = g * ATT_OWN + hl;
+-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
++    const float val = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
++    if (out) out[((size_t) t * ATT_OWN + hl) * HD + i] = val;
++    if (yq) {
++        const float amax = wmax(fabsf(val)), sm = wsum(val);
++        const float d = amax / 127.0f;
++        const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(val / d);
++        const int b = hl * (HD / 32) + (i >> 5), lane = i & 31;
++        block_q8_1& q = yq[(size_t) t * (ATT_OWN * HD / 32) + b];
++        q.qs[lane] = qv;
++        if (lane == 0) q.ds = make_half2(__float2half(d), __float2half(sm));
++        if (tq) {
++            tq[(size_t) t * (ATT_OWN * HD) + b * 32 + lane] = qv;
++            if (lane == 0) td[(size_t) t * (ATT_OWN * HD / 32) + b] = __half2float(__float2half(d));
++        }
++    }
+ }
+ 
+ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const float* acc_in, const AttPart* mz_in, float* out,
+@@ -1286,24 +1308,25 @@
+     a.up2 = up2;
+     cudaStream_t s = (cudaStream_t) st;
+     const bool one = T <= hc1_rows(), h16 = hc_f16();
++    static const bool dual_up = env_int("FNX_CODEX_HC_DUAL_UP", FNX_Q35 && FNX_ARCH == 60 && NCARD == 4) != 0;  // [Codex]
+     const int grid = hc_grid();
+     switch (T) {
+-        case 1: hc_launch<1>(a, s, one, grid, h16); break;
+-        case 2: hc_launch<2>(a, s, one, grid, h16); break;
+-        case 3: hc_launch<3>(a, s, one, grid, h16); break;
+-        case 4: hc_launch<4>(a, s, one, grid, h16); break;
+-        case 5: hc_launch<5>(a, s, one, grid, h16); break;
+-        case 6: hc_launch<6>(a, s, one, grid, h16); break;
+-        case 7: hc_launch<7>(a, s, one, grid, h16); break;
+-        case 8: hc_launch<8>(a, s, one, grid, h16); break;
+-        case 9: hc_launch<9>(a, s, one, grid, h16); break;
+-        case 10: hc_launch<10>(a, s, one, grid, h16); break;
+-        case 11: hc_launch<11>(a, s, one, grid, h16); break;
+-        case 12: hc_launch<12>(a, s, one, grid, h16); break;
+-        case 13: hc_launch<13>(a, s, one, grid, h16); break;
+-        case 14: hc_launch<14>(a, s, one, grid, h16); break;
+-        case 15: hc_launch<15>(a, s, one, grid, h16); break;
+-        case 16: hc_launch<16>(a, s, one, grid, h16); break;
++        case 1: hc_launch<1>(a, s, one, grid, h16, dual_up); break;
++        case 2: hc_launch<2>(a, s, one, grid, h16, dual_up); break;
++        case 3: hc_launch<3>(a, s, one, grid, h16, dual_up); break;
++        case 4: hc_launch<4>(a, s, one, grid, h16, dual_up); break;
++        case 5: hc_launch<5>(a, s, one, grid, h16, dual_up); break;
++        case 6: hc_launch<6>(a, s, one, grid, h16, dual_up); break;
++        case 7: hc_launch<7>(a, s, one, grid, h16, dual_up); break;
++        case 8: hc_launch<8>(a, s, one, grid, h16, dual_up); break;
++        case 9: hc_launch<9>(a, s, one, grid, h16, dual_up); break;
++        case 10: hc_launch<10>(a, s, one, grid, h16, dual_up); break;
++        case 11: hc_launch<11>(a, s, one, grid, h16, dual_up); break;
++        case 12: hc_launch<12>(a, s, one, grid, h16, dual_up); break;
++        case 13: hc_launch<13>(a, s, one, grid, h16, dual_up); break;
++        case 14: hc_launch<14>(a, s, one, grid, h16, dual_up); break;
++        case 15: hc_launch<15>(a, s, one, grid, h16, dual_up); break;
++        case 16: hc_launch<16>(a, s, one, grid, h16, dual_up); break;
+         default: throw std::runtime_error("hc_read: T out of range");
+     }
+     ck_launch("hc_read");
+@@ -1433,8 +1456,10 @@
+     // bit; 29 Nov at 262k T 2-4 0.125-0.147 -> 0.071-0.096 ms a layer), 5 rows and more on k_idx_score_a
+     static const bool stage = env_int("FNX_QSA_STAGE", 0) != 0;
+     if (stage && T <= 4) {
+-        if (T <= 2) k_idx_score_s<2><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+-        else k_idx_score_s<4><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
++        // [Gemini] 224 blocks = 4*56 SMs (2 waves of 112) instead of 512 blocks
++        static const int sblocks = (int) env_int("FNX_QSA_STAGE_BLOCKS", 224);
++        if (T <= 2) k_idx_score_s<2><<<sblocks, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
++        else k_idx_score_s<4><<<sblocks, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+         return true;
+     }
+     int nb = 1;
+@@ -1480,8 +1505,9 @@
+ 
+ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, int T, void* st) {
+     cudaStream_t s = (cudaStream_t) st;
+-    const int grid = (QSA_ROWS + 7) / 8;
+-#define FNX_QP(t) k_idx_proj<t><<<grid, 256, 0, s>>>(wq, wk, x, y)
++    // [Gemini] 128 threads (4 warps/block -> 160 blocks)
++    const int grid = (QSA_ROWS + 3) / 4;
++#define FNX_QP(t) k_idx_proj<t><<<grid, 128, 0, s>>>(wq, wk, x, y)
+     switch (T) {
+         case 1: FNX_QP(1); break;
+         case 2: FNX_QP(2); break;
+@@ -1513,7 +1539,7 @@
+     __half* r = reinterpret_cast<__half*>(ring);
+     __half* pl = reinterpret_cast<__half*>(pooled);
+     if (T + QSA_POOL > qsa_ring) throw std::runtime_error("qsa: the ring is shorter than a window and a block");
+-    k_idx_prep_pool<<<dim3(T, QSA_HEADS + 2), QSA_DIM, 0, s>>>(y, qn, kn, r, qsa_ring, q, pl, g, pos0, eps, base);
++    k_idx_prep_pool<<<dim3(T, QSA_HEADS + 2), 32, 0, s>>>(y, qn, kn, r, qsa_ring, q, pl, g, pos0, eps, base);
+     // FNX_QSA_DENSE=1 (for comparisons): no selection, every row attends every position
+     static const bool dense_only = env_flag("FNX_QSA_DENSE");
+     if (dense_only) {
+@@ -1531,13 +1557,18 @@
+ size_t p100_attn_dec_floats(int T);
+ void p100_attn_window(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells, int card, int T,
+                       float* part, float* scratch, void* st);
++// [Gemini] Flash-Decoding window path
++bool p100_flash_dec_on();
++int p100_flash_splits(int T);
++void p100_attn_window_flash(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells, int card, int T,
++                            float* part_splits, int splits, void* st);
+ size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
+ size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
+ int attn_rows() { return ATT_ROWS; }
+ int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
+ 
+ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag,
+-          int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
++          int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells, void* yq) {
+     ring_call_check(call, "attn");
+     float* acc = scratch;
+     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
+@@ -1546,6 +1577,9 @@
+     const __half* kc = reinterpret_cast<const __half*>(kc16);
+     const __half* vc = reinterpret_cast<const __half*>(vc16);
+     cudaStream_t s = (cudaStream_t) st;
++    int8_t* tq = nullptr;
++    float* td = nullptr;
++    if (yq) twin_of(yq, ATT_OWN * HD, tq, td);
+     // FNX_P100_ATTN_DEC=1: the prompt path's P100 kernels over the window's rows, their scratch in acc's room
+     if (p100_attn_dec_on() && g.q8 && p100_attn_dec_floats(T) <= (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD)
+         p100_attn_window(qg, kc16, vc16, g, pos0, cells, n_cells, ar.card, T, part, acc, s);
+@@ -1553,8 +1587,11 @@
+         k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+         k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+     }
+-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+-    else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
++    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, yq ? nullptr : out, (block_q8_1*) yq, tq, td, T, tag, call);
++    else {
++        k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
++        if (yq) quantize_q8_1(out, yq, ATT_OWN * HD, T, st);
++    }
+     ck_launch("attn");
+ }
+ 
+@@ -1575,7 +1612,7 @@
+     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
+     cudaStream_t s = (cudaStream_t) st;
+     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
++    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, nullptr, nullptr, nullptr, T, tag, call);
+     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     ck_launch("attn finish");
+ }
+@@ -1900,11 +1937,12 @@
+         float* kr = k + ((size_t) t * NKVH + kh) * HD;
+         norm_rope(kr, kn, p, eps, base, sh);
+         __syncthreads();
++        if (kv_card(j) != card) return;
+         x = kr[i];
+     } else {
++        if (kv_card(j) != card) return;
+         x = v[(size_t) t * NKVH * HD + e];
+     }
+-    if (kv_card(j) != card) return;
+     const int r = kv_local_block(j) * 4 + p % 4;
+     __half* cache = is_k ? kc : vc;
+     if (g.q8) {
+@@ -2093,7 +2131,36 @@
+     int8_t* tq;
+     float* td;
+     twin_of(yq, nv * HS, tq, td);
+-#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{})
++    // [Gemini] Fused norm+q8 at T<=2 (saves launch overhead), split norm+q8 at T>=3 (removes __threadfence/atomics)
++    static const int split_min_t = (int) env_int("FNX_GDN_SPLIT_MIN_T", 3);
++    static const bool stream_snap = env_int("FNX_CODEX_GDN_STCS", 0) != 0;
++    if (T >= split_min_t) {
++#define FNX_GDN_S(t) k_gdn_core<t, true><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}, stream_snap)
++        switch (T) {
++            case 1: FNX_GDN_S(1); break;
++            case 2: FNX_GDN_S(2); break;
++            case 3: FNX_GDN_S(3); break;
++            case 4: FNX_GDN_S(4); break;
++            case 5: FNX_GDN_S(5); break;
++            case 6: FNX_GDN_S(6); break;
++            case 7: FNX_GDN_S(7); break;
++            case 8: FNX_GDN_S(8); break;
++            case 9: FNX_GDN_S(9); break;
++            case 10: FNX_GDN_S(10); break;
++            case 11: FNX_GDN_S(11); break;
++            case 12: FNX_GDN_S(12); break;
++            case 13: FNX_GDN_S(13); break;
++            case 14: FNX_GDN_S(14); break;
++            case 15: FNX_GDN_S(15); break;
++            case 16: FNX_GDN_S(16); break;
++            default: throw std::runtime_error("gdn_core: T out of range");
++        }
++#undef FNX_GDN_S
++        k_gdn_norm_q8<<<dim3(nv, T), HS, 0, s>>>(qkvz, nw, scratch, y, nk, nv, eps, tq, td, y32);
++        ck_launch("gdn_core");
++        return;
++    }
++#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}, stream_snap)
+     switch (T) {
+         case 1: FNX_GDN(1); break;
+         case 2: FNX_GDN(2); break;
+@@ -2679,7 +2746,16 @@
+     // for its one use, q/k/v (8192 rows and more): fewer kernels to compile
+     if constexpr (SEG) {
+         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
+-        if (T <= 6) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
++        // [Gemini] Split T >= FNX_Q8S_TWO_T like non-segmented path, and allow tuning R=2 cutoff
++        if (T >= FNX_Q8S_TWO_T) {
++            Q8Segs h = g;
++            for (int i = 0; i < Q8S_SEGS; ++i) h.out[i] += (size_t) 8 * g.stride[i];
++            q8s_run<SEG>(g, rows, cols, y, 8, st);
++            q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
++            return;
++        }
++        static const int seg_r2_maxt = (int) env_int("FNX_Q8S_SEG_R2_MAXT", 6);
++        if (T <= seg_r2_maxt) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+         else q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+     } else {
+ #if FNX_27B
+@@ -2703,6 +2779,13 @@
+             q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
+             return;
+         }
++        // [Gemini] 2048x1024 (ssm_out, wo): R=2 uses >100 regs (2 blocks/SM) at T=6,7,9+; use R=1 except T=8 (76 regs)
++        static const int r1_mint = (int) env_int("FNX_Q8S_2K_R1_MINT", 6);
++        if (rows == 2048 && cols == 1024 && T >= r1_mint && T != 8) {
++            q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
++            ck_launch("q8s_gemv");
++            return;
++        }
+         if (rows >= 8192 && T >= FNX_Q8S_R4_T) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+         else if (rows >= 2048) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+ #endif
+@@ -2722,6 +2805,12 @@
+ void q8s_gemv_segs(const Q8S* w, const int* rows, float* const* out, const int* out_stride, int n, int cols, const void* y, int T,
+                    void* st) {
+     if (n < 1 || n > Q8S_SEGS) throw std::runtime_error("q8s_gemv_segs: 1.." + std::to_string(Q8S_SEGS) + " matrices");
++    for (int s = 0; s < n; ++s) {
++        if (rows[s] % 4 != 0) {
++            for (int k = 0; k < n; ++k) q8s_gemv(w[k], rows[k], cols, y, out[k], out_stride[k], T, st);
++            return;
++        }
++    }
+     Q8Segs g{};
+     int end = 0;
+     for (int s = 0; s < Q8S_SEGS; ++s) {
+@@ -2738,7 +2827,7 @@
+ template <int R, bool SPLIT>
+ void q8s_ab_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, const float* W,
+                    const float* x, float* yf, int rf, int T, cudaStream_t s) {
+-    const dim3 grid(rf + (rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
++    const dim3 grid((rf + 1) / 2 + (rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
+ #define FNX_QA(t) k_q8s_ab<t, R, SPLIT><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td, W, x, yf, rf)
+     switch (T) {
+         case 1: FNX_QA(1); break;
+@@ -2787,7 +2876,8 @@
+     if (rows >= 8192) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
+     else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+ #else
+-    if (rows < 4096 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 4096..8191 rows (qkvz)");
++    // [Gemini] Allow 2048..8191 rows (qkvz is 3072 on Qwen4-35B-A3B)
++    if (rows < 2048 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 2048..8191 rows (qkvz)");
+     q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+ #endif
+     ck_launch("q8s_gemv_f32");
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/kernels.hpp b/engine/src/kernels.hpp
+--- a/engine/src/kernels.hpp	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/kernels.hpp	2026-12-05 13:00:52.653275279 +0200
+@@ -238,8 +238,9 @@
+ // (j / NCARD) * 4 + p % 4), every head (qg: [T][NQH][q | gate]); cells/n_cells: QSA's selection as this card's local
+ // indices (n_cells[t] = -1: every owned position up to the row's). The cards' partials are merged on the ring: out
+ // gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated
++// [Gemini] Optional yq fuses quantize_q8_1 into the attention merge kernel
+ void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag, int call,
+-          const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr);
++          const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr, void* yq = nullptr);
+ // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's
+ // position on its lane's pages (lr; cells / n_cells and qg indexed by the row), attn_finish the merge across the cards
+ void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/p100_moe.cu b/engine/src/p100_moe.cu
+--- a/engine/src/p100_moe.cu	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/p100_moe.cu	2026-12-05 01:12:24.013336768 +0200
+@@ -157,6 +157,52 @@
+     }
+ }
+ 
++// [Claude] 2026-11-24 (ported from Megla123's 2026-11-18 P100 port): Q8_0 experts whose slice has a column count that is not a multiple of 64 (down on 4 cards: 640 / 4 = 160).
++// The job kernels above step 64 columns at a time; this one is plain: block (32 rows, job), the job's activation rows (f16) and the
++// 32 weight rows dequantized to f16 in shared memory, each thread a row x every 8th token, sums in f32 per 32-value block.
++__global__ void k_claude_q8_job_any(JobArgs a) {
++    extern __shared__ __half csm[];
++    const int ji = int(blockIdx.y);
++    if (ji >= *a.njobs) return;
++    const BigJob& jb = a.jobs[ji];
++    const int tend = jb.n, K = a.K, N = a.N, n00 = int(blockIdx.x) * 32, tid = int(threadIdx.x);
++    __half* const sw = csm;               // [32][K]
++    __half* const sx = csm + 32 * K;      // [tend][K]
++    const uint8_t* const we = reinterpret_cast<const uint8_t*>(moe_expert_(a.wa, a.sa, a.ep, jb.w));
++    const int nb = K / 32;
++    for (int i = tid; i < 32 * nb; i += blockDim.x) {
++        const int r = i / nb, b = i % nb;
++        __half* d = sw + r * K + b * 32;
++        if (n00 + r < N) {
++            const uint8_t* blk = we + size_t(n00 + r) * a.row_bytes + size_t(b) * 34;
++            const float sc = __half2float(*reinterpret_cast<const __half*>(blk));
++            for (int j = 0; j < 32; ++j) d[j] = __float2half(sc * float(int8_t(blk[2 + j])));
++        } else for (int j = 0; j < 32; ++j) d[j] = __float2half(0.0f);
++    }
++    const __half* X = reinterpret_cast<const __half*>(a.X);
++    const int ldx = a.ldx_u * 8;
++    for (int i = tid; i < tend * K; i += blockDim.x) {
++        const int t = i / K, c = i % K;
++        sx[i] = X[size_t(jb.y[t]) * ldx + c];
++    }
++    __syncthreads();
++    const int r = tid & 31, row = n00 + r;
++    if (row >= N) return;
++    for (int t = tid >> 5; t < tend; t += blockDim.x >> 5) {
++        const __half2* w2 = reinterpret_cast<const __half2*>(sw + r * K);
++        const __half2* x2 = reinterpret_cast<const __half2*>(sx + t * K);
++        float acc = 0.0f;
++        for (int b = 0; b < K / 2; b += 16) {
++            __half2 h = __float2half2_rn(0.0f);
++#pragma unroll
++            for (int j = 0; j < 16; ++j) h = __hfma2(w2[b + j], x2[b + j], h);
++            const float2 f = __half22float2(h);
++            acc += f.x + f.y;
++        }
++        a.Y[size_t(jb.out[t]) * N + row] = acc;
++    }
++}
++
+ template <int TY>
+ void job_launch(const JobArgs& a, int njobs_cap, cudaStream_t s) {
+     constexpr std::size_t smem = (std::size_t(k4NB) * k4KU + std::size_t(k4TB) * k4KU + std::size_t(k4NB) * kSU<TY> + TabU<TY>::n) * 16 + sizeof(BigJob);
+@@ -578,7 +624,8 @@
+ // mode 0: k_gemm4_job; 1, 2, 3, 4: FNX_PF_JOBV's kernel (the same bits)
+ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, int mode, void* st) {
+     cudaStream_t s = (cudaStream_t) st;
+-    if (A.n_in % 64) throw std::runtime_error("p100 moe: columns not in units of 64");
++    const bool claude_any = A.n_in % 64 && A.type == T_Q8_0 && A.n_in % 32 == 0;   // [Claude] 4 cards: down's 160 columns
++    if (A.n_in % 64 && !claude_any) throw std::runtime_error("p100 moe: columns not in units of 64");
+     JobArgs a{};
+     a.t = tabs(s);
+     a.wa = (const char*) A.p;
+@@ -592,6 +639,14 @@
+     a.ldx_u = A.n_in / 8;
+     a.N = A.n_out;
+     a.K = A.n_in;
++    if (claude_any) {   // [Claude]
++        const size_t sm = size_t(32 + PF_JOB) * A.n_in * sizeof(__half);
++        if (sm > 48 * 1024) throw std::runtime_error("p100 moe: Q8_0 slice too wide for the any-column kernel");
++        k_claude_q8_job_any<<<dim3(unsigned((a.N + 31) / 32), unsigned(njobs_cap)), 256, sm, s>>>(a);
++        const cudaError_t e = cudaGetLastError();
++        if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe (claude q8 any): ") + cudaGetErrorString(e));
++        return;
++    }
+     if (mode == 6) mode = A.n_in <= 640 ? 5 : 4;   // jobv6: down (K 320 a card) on mode 5's tiles, gate|up on mode 4
+     if (mode == 7) mode = A.n_in <= 640 ? 5 : 7;   // jobv7: down as 6, gate|up on k_job_v7 (IQ2_S on mode 4)
+     a.fit = mode >= 3;   // jobv4: mode 4 is 3 with its loads ahead; jobv5: mode 5 its own kernel
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/prefill.cu b/engine/src/prefill.cu
+--- a/engine/src/prefill.cu	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/prefill.cu	2026-12-05 15:50:22.763711954 +0200
+@@ -497,8 +497,8 @@
+     // ag_st: the gathers' stream; ev_hcd / ev_agd: a chunk's hc read / its gather done
+     bool sp = false;
+     float* mixk[2] = {};
+-    float *ghb[2] = {}, *gnhb[2] = {};
+-    unsigned *gflags = nullptr, *gnflags = nullptr;
++    float *ghb[2] = {}, *pghb[2][NCARD] = {};        // [Claude] FNX_PF_SP on NCARD >= 2 (port of Gemini's scream-flash): peer host gather buffers
++    unsigned *gflags = nullptr, *pgflags[NCARD] = {}; // [2 sets][1 + NCARD]: ready + per-peer consumed
+     unsigned gseq = 0;
+     cudaStream_t ag_st = nullptr;
+     cudaEvent_t ev_hcd[Engine::PF_PASS], ev_agd[Engine::PF_PASS];
+@@ -776,22 +776,30 @@
+ // into base. Flags [set][0]: the rows are in; [set][1]: the receiver has them (the sender's next use of the set waits for that). Every
+ // card makes the same calls in the same order (seq)
+ void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStream_t s) {
+-    static_assert(NCARD == 2, "pf_gather: two cards");
++    // [Claude] FNX_PF_SP on NCARD >= 2 (Gemini's port): each card copies its own slice to its host buffer once, signals ready, then
++    // copies the other NCARD - 1 slices in and signals each consumed
++    constexpr int GSTRIDE = 1 + NCARD;
+     const unsigned seq = ++p.gseq;
+-    const int set = (int) (seq & 1u), own = (g + 1) % NCARD, oth = g;
++    const int set = (int) (seq & 1u), own = (g + 1) % NCARD;
+     auto r0 = [&](int k) { return k * C / NCARD; };
+     auto rows = [&](int k) { return r0(k + 1) - r0(k); };
+     CUstream cs = (CUstream) s;
+-    if (seq > 2) cud(cuStreamWaitValue32(cs, (CUdeviceptr) (p.gflags + set * 2 + 1), seq - 2, CU_STREAM_WAIT_VALUE_GEQ), "gather consumed");
++    if (seq > 2)
++        for (int d = 0; d < NCARD; ++d)
++            if (d != g)
++                cud(cuStreamWaitValue32(cs, (CUdeviceptr) (p.gflags + set * GSTRIDE + 1 + d), seq - 2, CU_STREAM_WAIT_VALUE_GEQ), "gather consumed");
+     if (rows(own) > 0)
+-        ckc(cudaMemcpyAsync(p.gnhb[set], base + (size_t) r0(own) * row_floats, (size_t) rows(own) * row_floats * sizeof(float), cudaMemcpyDefault, s),
++        ckc(cudaMemcpyAsync(p.ghb[set], base + (size_t) r0(own) * row_floats, (size_t) rows(own) * row_floats * sizeof(float), cudaMemcpyDefault, s),
+             "gather send");
+-    cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.gnflags + set * 2), seq, 0), "gather flag");
+-    cud(cuStreamWaitValue32(cs, (CUdeviceptr) (p.gflags + set * 2), seq, CU_STREAM_WAIT_VALUE_GEQ), "gather wait");
+-    if (rows(oth) > 0)
+-        ckc(cudaMemcpyAsync(base + (size_t) r0(oth) * row_floats, p.ghb[set], (size_t) rows(oth) * row_floats * sizeof(float), cudaMemcpyDefault, s),
+-            "gather in");
+-    cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.gnflags + set * 2 + 1), seq, 0), "gather read");
++    cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.gflags + set * GSTRIDE), seq, 0), "gather flag");
++    for (int step = 1; step < NCARD; ++step) {
++        const int d = (g + step) % NCARD, part = (d + 1) % NCARD;
++        cud(cuStreamWaitValue32(cs, (CUdeviceptr) (p.pgflags[d] + set * GSTRIDE), seq, CU_STREAM_WAIT_VALUE_GEQ), "gather wait");
++        if (rows(part) > 0)
++            ckc(cudaMemcpyAsync(base + (size_t) r0(part) * row_floats, p.pghb[set][d], (size_t) rows(part) * row_floats * sizeof(float),
++                                cudaMemcpyDefault, s), "gather in");
++        cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.pgflags[d] + set * GSTRIDE + 1 + g), seq, 0), "gather read");
++    }
+ }
+ 
+ // edge0_patch6.py: r [C][LAT_HW] (the other card's part of z) += this card's, z's rows at stride LAT_W; f16 values added in f32
+@@ -811,7 +819,7 @@
+ // of this card's groups into lrx (pf_lat_zadd adds this card's, a pass later). Every card makes the same calls in the same order (lseq), and
+ // the exchange is the last thing a card queues in its pass: the other card's send must be queued before this card queues more
+ void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
+-    static_assert(NCARD == 2, "pf_lat_swap: two cards");
++    if (NCARD != 2) throw std::runtime_error("pf_lat_swap (FNX_LAT_SPLIT): two cards only");   // [Claude] was static_assert
+     if (!p.lrx || !p.lflags || !p.lnflags) throw std::runtime_error("FNX_LAT_SPLIT: the prompt path's latent exchange buffers");
+     const unsigned seq = ++p.lseq;
+     const int set = (int) (seq & 1u), own = h * LAT_HW, oth = (1 - h) * LAT_HW;   // lat16's columns: this card's groups, the other's
+@@ -937,6 +945,7 @@
+ }
+ }  // namespace
+ 
++const std::vector<int>& df2_slots();   // [Claude] DFlash2 taps (engine.cu)
+ void Engine::pf_clear_ring(int c) {
+     const Pf& p = *pf_[(size_t) c];
+     if (!p.ring_sm) return;   // the decode ring's buffers otherwise
+@@ -956,7 +965,7 @@
+         for (unsigned* f : p.aflags) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
+         p.seq = p.att_seq[0] = p.att_seq[1] = start;
+         if (p.sp) {   // FNX_PF_SP: the gathers count from 0 again
+-            ckc(cudaMemset(p.gflags, 0, 4 * sizeof(unsigned)), "gather flags");
++            ckc(cudaMemset(p.gflags, 0, (size_t) 2 * (1 + NCARD) * sizeof(unsigned)), "gather flags");   // [Claude] NCARD >= 2
+             p.gseq = 0;
+         }
+         if (p.lflags) {   // edge0_patch6.py: the latent exchanges count from 0 again
+@@ -1188,12 +1197,12 @@
+             p->lflags = hpalloc<unsigned>(4);
+         }
+         // FNX_PF_SP (idea 58, sp_patch.py): a second mixed, the gathers' host rows (half a chunk of rows of D, two sets), flags, stream
+-        if (env_int("FNX_PF_SP", 0) != 0 && NCARD == 2 && p->overlap && !p->ring_sm) {
++        if (env_int("FNX_PF_SP", 0) != 0 && NCARD >= 2 && p->overlap && !p->ring_sm) {   // [Claude] NCARD >= 2
+             p->sp = true;
+             p->mixk[0] = p->mixed;
+             p->mixk[1] = palloc<float>((size_t) pf_c_ * N);
+-            for (int k = 0; k < 2; ++k) p->ghb[k] = hpalloc<float>((size_t) (pf_c_ + 1) / 2 * D);
+-            p->gflags = hpalloc<unsigned>(4);
++            for (int k = 0; k < 2; ++k) p->ghb[k] = hpalloc<float>((size_t) ((pf_c_ + NCARD - 1) / NCARD) * D);   // [Claude]
++            p->gflags = hpalloc<unsigned>((size_t) 2 * (1 + NCARD));
+             ckc(cudaStreamCreateWithFlags(&p->ag_st, cudaStreamNonBlocking), "gather stream");
+             own_stream(p->ag_st);
+             for (int k = 0; k < PF_PASS; ++k)
+@@ -1266,8 +1275,10 @@
+         const Pf& n = *pf_[(c + 1) % NCARD];
+         if (p.sp != n.sp) throw std::runtime_error("FNX_PF_SP: on every card or on none");
+         if (!p.sp) continue;
+-        for (int k = 0; k < 2; ++k) p.gnhb[k] = n.ghb[k];
+-        p.gnflags = n.gflags;
++        for (int d = 0; d < NCARD; ++d) {   // [Claude] every card's buffers
++            for (int k = 0; k < 2; ++k) p.pghb[k][d] = pf_[d]->ghb[k];
++            p.pgflags[d] = pf_[d]->gflags;
++        }
+     }
+     for (int c = 0; c < NCARD; ++c) {
+         Pf& p = *pf_[c];
+@@ -1403,6 +1414,7 @@
+             const std::vector<int> rows(tokens.begin() + i, tokens.begin() + i + T);
+             const int p = pos();
+             window(rows);
++            df2_ring_window(p, (int) T);   // [Claude] DFlash2
+             i += T;
+             if (mtp_) {   // the draft layer reads them as a run of windows does: each row with the token after it
+                 std::vector<int> next(rows.begin() + 1, rows.end());
+@@ -1739,6 +1751,9 @@
+                     if (spl) ckc(cudaStreamWaitEvent(s, p.ev_agd[j], 0), "mixed gathered");
+                     p.mixed = p.mixk[j & 1];
+                     k_f32_f16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, p.xh);   // the f16 of mixed (the next chunk's hc read used xh)
++                    if (c == 0 && df2_slots()[(size_t) l] >= 0)   // [Claude] DFlash2: this chunk's block inputs of a tap layer into the prompt ring
++                        df2_ring_put(p.mixed, (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) df2_slots()[(size_t) l] * N,
++                                     pos0[(size_t) j], C, s);
+                     if (!is_attn(l)) {
+                         const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
+                         pf_prof_mark(b, PF_QKVZ);
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/qsa.cuh b/engine/src/qsa.cuh
+--- a/engine/src/qsa.cuh	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/qsa.cuh	2026-12-05 03:38:01.959549427 +0200
+@@ -19,21 +19,27 @@
+ 
+ // y[t][r] = W_r . x[t] for the QSA_ROWS rows (r < QSA_HEADS * QSA_DIM: wq row r, else wk row r - that many), bf16 weights,
+ // f32 activations; a warp per row
++// [Gemini] 128 threads (4 warps/block -> 160 blocks on 56 SMs) + vectorized uint4/float4 loads
+ template <int T>
+-__global__ void __launch_bounds__(256) k_idx_proj(const uint16_t* __restrict__ wq, const uint16_t* __restrict__ wk,
++__global__ void __launch_bounds__(128) k_idx_proj(const uint16_t* __restrict__ wq, const uint16_t* __restrict__ wk,
+                                                  const float* __restrict__ x, float* __restrict__ y) {
+-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x * 8 + warp;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x * 4 + warp;
+     if (r >= QSA_ROWS) return;
+     const uint16_t* w = r < QSA_HEADS * QSA_DIM ? wq + (size_t) r * N : wk + (size_t) (r - QSA_HEADS * QSA_DIM) * N;
+     float acc[T] = {};
+-#pragma unroll 4
+-    for (int c = lane * 2; c < N; c += 64) {
+-        const unsigned wv = *reinterpret_cast<const unsigned*>(w + c);
+-        const float w0 = bf16f((uint16_t) (wv & 0xffffu)), w1 = bf16f((uint16_t) (wv >> 16));
++#pragma unroll 2
++    for (int c = lane * 8; c < N; c += 256) {
++        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w + c));
++        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
++        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
++        const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
++        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+ #pragma unroll
+         for (int t = 0; t < T; ++t) {
+-            const float2 xv = *reinterpret_cast<const float2*>(x + (size_t) t * N + c);
+-            acc[t] = fmaf(w0, xv.x, fmaf(w1, xv.y, acc[t]));
++            const float4* xp = reinterpret_cast<const float4*>(x + (size_t) t * N + c);
++            const float4 xa = __ldg(xp), xb = __ldg(xp + 1);
++            acc[t] = fmaf(w0, xa.x, fmaf(w1, xa.y, fmaf(w2, xa.z, fmaf(w3, xa.w, acc[t]))));
++            acc[t] = fmaf(w4, xb.x, fmaf(w5, xb.y, fmaf(w6, xb.z, fmaf(w7, xb.w, acc[t]))));
+         }
+     }
+ #pragma unroll
+@@ -95,31 +101,76 @@
+     pooled[kvp_block(g, j) + i] = __float2half_rn(idx_norm_rope(v, kn, p - (QSA_POOL - 1), eps, base, sh, buf));
+ }
+ 
++// [Gemini] Warp-only (32 threads, 4 elements/thread) RMS norm + NEOX rotary for QSA_DIM=128, QSA_ROT=64: 0 barriers, 0 smem
++__device__ __forceinline__ void idx_norm_rope_w(float& v0, float& v1, float& v2, float& v3, const float* w, int pos, float eps, const Rope& base) {
++    const int lane = threadIdx.x;
++    const float s0 = wsum(v0 * v0), s1 = wsum(v1 * v1), s2 = wsum(v2 * v2), s3 = wsum(v3 * v3);
++    const float r = rsqrtf((((s0 + s1) + s2) + s3) / (float) QSA_DIM + eps);
++    v0 *= r * w[lane];
++    v1 *= r * w[lane + 32];
++    v2 *= r * w[lane + 64];
++    v3 *= r * w[lane + 96];
++    const float theta = (float) rope_pos(base, pos, lane) * rope_unit_freq(base, lane, QSA_ROT);
++    float sn, cs;
++    sincosf(theta, &sn, &cs);
++    sn *= base.mscale; cs *= base.mscale;
++    const float x0 = v0, x1 = v1;
++    v0 = x0 * cs - x1 * sn;
++    v1 = x0 * sn + x1 * cs;
++}
++
+ // k_idx_prep and k_idx_pool in one launch: parts 0 .. QSA_HEADS as k_idx_prep's, part QSA_HEADS + 1 k_idx_pool's, which
+ // takes the window's own raw keys from y (rounded to f16 as the ring holds them) and the earlier ones from the ring
+-__global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restrict__ y, const float* __restrict__ qn,
+-                                                           const float* __restrict__ kn, __half* ring, int ring_rows, float* __restrict__ q,
+-                                                           __half* pooled, KvPages g, const int* pos0p, float eps, Rope base) {
+-    const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x, pos0 = *pos0p, p = pos0 + t;
+-    __shared__ float sh[32];
+-    __shared__ float buf[QSA_DIM];
++__global__ void __launch_bounds__(32) k_idx_prep_pool(const float* __restrict__ y, const float* __restrict__ qn,
++                                                      const float* __restrict__ kn, __half* ring, int ring_rows, float* __restrict__ q,
++                                                      __half* pooled, KvPages g, const int* pos0p, float eps, Rope base) {
++    static_assert(QSA_DIM == 128 && QSA_ROT == 64, "warp prep_pool assumes QSA_DIM=128, QSA_ROT=64");
++    const int t = blockIdx.x, part = blockIdx.y, lane = threadIdx.x, pos0 = *pos0p, p = pos0 + t;
+     const float* yt = y + (size_t) t * QSA_ROWS;
+     if (part < QSA_HEADS) {
+-        q[(size_t) t * QSA_HEADS * QSA_DIM + part * QSA_DIM + i] = idx_norm_rope(yt[part * QSA_DIM + i], qn, p, eps, base, sh, buf);
++        const float* src = yt + part * QSA_DIM;
++        float v0 = src[lane], v1 = src[lane + 32], v2 = src[lane + 64], v3 = src[lane + 96];
++        idx_norm_rope_w(v0, v1, v2, v3, qn, p, eps, base);
++        float* dst = q + (size_t) t * QSA_HEADS * QSA_DIM + part * QSA_DIM;
++        dst[lane] = v0; dst[lane + 32] = v1; dst[lane + 64] = v2; dst[lane + 96] = v3;
+     } else if (part == QSA_HEADS) {
+-        ring[(size_t) (p % ring_rows) * QSA_DIM + i] = __float2half_rn(yt[QSA_HEADS * QSA_DIM + i]);
++        const float* src = yt + QSA_HEADS * QSA_DIM;
++        __half* dst = ring + (size_t) (p % ring_rows) * QSA_DIM;
++        dst[lane] = __float2half_rn(src[lane]);
++        dst[lane + 32] = __float2half_rn(src[lane + 32]);
++        dst[lane + 64] = __float2half_rn(src[lane + 64]);
++        dst[lane + 96] = __float2half_rn(src[lane + 96]);
+     } else {
+         if ((p + 1) % QSA_POOL != 0) return;
+-        float v = 0.f;
++        float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+ #pragma unroll
+         for (int m = 0; m < QSA_POOL; ++m) {
+             const int pm = p - (QSA_POOL - 1) + m;
+-            v += __half2float(pm >= pos0 ? __float2half_rn(y[(size_t) (pm - pos0) * QSA_ROWS + QSA_HEADS * QSA_DIM + i])
+-                                         : ring[(size_t) (pm % ring_rows) * QSA_DIM + i]);
++            if (pm >= pos0) {
++                const float* src = y + (size_t) (pm - pos0) * QSA_ROWS + QSA_HEADS * QSA_DIM;
++                v0 += __half2float(__float2half_rn(src[lane]));
++                v1 += __half2float(__float2half_rn(src[lane + 32]));
++                v2 += __half2float(__float2half_rn(src[lane + 64]));
++                v3 += __half2float(__float2half_rn(src[lane + 96]));
++            } else {
++                const __half* src = ring + (size_t) (pm % ring_rows) * QSA_DIM;
++                v0 += __half2float(src[lane]);
++                v1 += __half2float(src[lane + 32]);
++                v2 += __half2float(src[lane + 64]);
++                v3 += __half2float(src[lane + 96]);
++            }
+         }
+-        v *= 1.0f / (float) QSA_POOL;
++        v0 *= 1.0f / (float) QSA_POOL;
++        v1 *= 1.0f / (float) QSA_POOL;
++        v2 *= 1.0f / (float) QSA_POOL;
++        v3 *= 1.0f / (float) QSA_POOL;
++        idx_norm_rope_w(v0, v1, v2, v3, kn, p - (QSA_POOL - 1), eps, base);
+         const int j = (p + 1) / QSA_POOL - 1;
+-        pooled[kvp_block(g, j) + i] = __float2half_rn(idx_norm_rope(v, kn, p - (QSA_POOL - 1), eps, base, sh, buf));
++        __half* dst = pooled + kvp_block(g, j);
++        dst[lane] = __float2half_rn(v0);
++        dst[lane + 32] = __float2half_rn(v1);
++        dst[lane + 64] = __float2half_rn(v2);
++        dst[lane + 96] = __float2half_rn(v3);
+     }
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.o' '--exclude=*.a' '--exclude=*.so' '--exclude=*.bin' '--exclude=*.gguf' '--exclude=*.log' '--exclude=__pycache__' '--exclude=*.jsonl' '--exclude=*.pyc' '--exclude=*.orig' '--exclude=*.before*' '--exclude=*.rej' '--exclude=.venv' '--exclude=venv' '--exclude=node_modules' '--exclude=*.pack' '--exclude=*.png' '--exclude=*.zip' '--exclude=*.tar*' '--exclude=test' '--exclude=CMakeFiles' '--exclude=*.faza*' '--exclude=*.novis' '--exclude=*.par1' a/engine/src/session.cpp b/engine/src/session.cpp
+--- a/engine/src/session.cpp	2026-12-04 14:03:05.000000000 +0200
++++ b/engine/src/session.cpp	2026-12-05 11:53:27.840269547 +0200
+@@ -11,6 +11,12 @@
+ #include <cstring>
+ #include <stdexcept>
+ #include <string>
++#if FNX_DF2
++#include "dflash2.hpp"   // [Claude] DFlash2 (claude/dflash2-p100/df2)
++#include "gguf.hpp"
++#include <cuda_runtime.h>
++#include <fstream>
++#endif
+ 
+ namespace fnx {
+ 
+@@ -422,7 +428,152 @@
+ }
+ 
+ // lookup_drafts with this session's LK, after the draft layer's d1
+-std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1, int* match) const { return lookup_drafts(ctx, LK_, d1, match); }
++
++// [Claude] Suffix lookup (FNX_SFX=1), after SuffixDecoding (arXiv 2411.04975): the lookup drafts from a hashed 3-gram index instead of a
++// backwards scan of the whole context (a scan of a 1M-token context costs about a millisecond a round), trying the most recent matches
++// whose next token agrees with d1 and keeping the one with the longest match behind it; and, when the conversation has none, from a
++// global history of the earlier requests' contexts in this process (FNX_SFX_GLOBAL_MTOK million tokens, default 8; 0: off).
++// The drafts stay fixed drafts under the same exact verify, so the output is the model's either way.
++namespace {
++struct SfxTable {
++    static constexpr int WAYS = 4;
++    std::vector<int32_t> pos;   // [buckets][WAYS] the most recent start positions of the 3-grams hashing there (-1: empty)
++    uint64_t mask = 0;
++    void init(int log2b) { pos.assign((size_t) WAYS << log2b, -1); mask = (1ull << log2b) - 1; }
++    static uint64_t key(const int* t) {
++        uint64_t h = (uint64_t) (uint32_t) t[0] * 0x9E3779B97F4A7C15ull;
++        h ^= (uint64_t) (uint32_t) t[1] * 0xC2B2AE3D27D4EB4Full + (h << 6) + (h >> 2);
++        h ^= (uint64_t) (uint32_t) t[2] * 0x165667B19E3779F9ull + (h << 6) + (h >> 2);
++        return h ^ (h >> 29);
++    }
++    void add(const int* t, int at) {   // t: the 3 tokens starting at position at
++        int32_t* b = &pos[(size_t) ((key(t) & mask) * WAYS)];
++        for (int i = WAYS - 1; i > 0; --i) b[i] = b[i - 1];
++        b[0] = at;
++    }
++    const int32_t* get(const int* t) const { return &pos[(size_t) ((key(t) & mask) * WAYS)]; }
++};
++struct Sfx {
++    bool on = false;
++    SfxTable ctx_t, glob_t;
++    const std::vector<int>* ctx = nullptr;   // the conversation being indexed (generate's ctx)
++    size_t indexed = 0;                      // 3-grams of ctx indexed: starts 0 .. indexed - 1
++    std::vector<int> glob;                   // earlier requests' contexts, each followed by -1
++    size_t glob_cap = 0;
++    long hits_ctx = 0, hits_glob = 0, calls = 0;
++    std::string file;   // FNX_SFX_FILE
++};
++Sfx& sfx() {
++    static Sfx* g = [] {
++        auto* x = new Sfx();
++        x->on = env_int("FNX_SFX", 0) != 0;
++        if (x->on) {
++            x->ctx_t.init(22);
++            x->glob_cap = (size_t) std::max<long long>(0, env_int("FNX_SFX_GLOBAL_MTOK", 8)) * 1000000;
++            if (x->glob_cap) x->glob_t.init(23);
++            // FNX_SFX_FILE: the history kept across restarts (int32 tokens, -1 between requests), loaded here and appended by sfx_end
++            if (const char* f = std::getenv("FNX_SFX_FILE"); f && *f && x->glob_cap) {
++                x->file = f;
++                if (FILE* fp = std::fopen(f, "rb")) {
++                    std::fseek(fp, 0, SEEK_END);
++                    const long n = std::ftell(fp) / 4;
++                    const long skip = std::max<long>(0, n - (long) x->glob_cap);
++                    std::fseek(fp, skip * 4, SEEK_SET);
++                    x->glob.resize((size_t) (n - skip));
++                    if (std::fread(x->glob.data(), 4, x->glob.size(), fp) != x->glob.size()) x->glob.clear();
++                    std::fclose(fp);
++                    if (!x->glob.empty() && x->glob.back() != -1) x->glob.push_back(-1);
++                    for (size_t i = 0; i + 3 <= x->glob.size() - 1; ++i) x->glob_t.add(&x->glob[i], (int) i);
++                    std::fprintf(stderr, "fnx: suffix lookup: %zu tokens of history from %s\n", x->glob.size(), f);
++                }
++            }
++        }
++        return x;
++    }();
++    return *g;
++}
++void sfx_begin(const std::vector<int>& ctx) {
++    Sfx& x = sfx();
++    if (!x.on) return;
++    std::fill(x.ctx_t.pos.begin(), x.ctx_t.pos.end(), -1);
++    x.ctx = &ctx, x.indexed = 0;
++}
++void sfx_end(const std::vector<int>& ctx) {   // the finished request's context joins the global history
++    Sfx& x = sfx();
++    if (!x.on) return;
++    x.ctx = nullptr;
++    if (!x.glob_cap || ctx.size() < 8) return;
++    bool rewrite = false;
++    if (x.glob.size() + ctx.size() + 1 > x.glob_cap) {   // full: keep the newer half
++        const size_t keep = x.glob_cap / 2, from = x.glob.size() > keep ? x.glob.size() - keep : 0;
++        x.glob.erase(x.glob.begin(), x.glob.begin() + (long) from);
++        std::fill(x.glob_t.pos.begin(), x.glob_t.pos.end(), -1);
++        for (size_t i = 0; i + 3 <= x.glob.size(); ++i) x.glob_t.add(&x.glob[i], (int) i);
++        rewrite = true;
++    }
++    if (ctx.size() + 1 > x.glob_cap) return;
++    const size_t g0 = x.glob.size();
++    x.glob.insert(x.glob.end(), ctx.begin(), ctx.end());
++    x.glob.push_back(-1);
++    for (size_t i = g0; i + 3 <= x.glob.size() - 1; ++i) x.glob_t.add(&x.glob[i], (int) i);
++    if (!x.file.empty()) {   // FNX_SFX_FILE: append this request (or rewrite after trimming)
++        if (FILE* fp = std::fopen(x.file.c_str(), rewrite ? "wb" : "ab")) {
++            const int* d = rewrite ? x.glob.data() : x.glob.data() + g0;
++            const size_t n = rewrite ? x.glob.size() : x.glob.size() - g0;
++            std::fwrite(d, 4, n, fp);
++            std::fclose(fp);
++        }
++    }
++}
++// the best match among a table's candidates for the 3 tokens tail (ending the sequence seq at n0 + 3): continuation seq/src[s + 3 ...]
++bool sfx_pick(const SfxTable& t, const std::vector<int>& src, size_t limit, const std::vector<int>& seq, size_t n0, int lk, int d1,
++              size_t* best_s, int* best_m) {
++    const int32_t* b = t.get(&seq[n0]);
++    bool found = false;
++    for (int w = 0; w < SfxTable::WAYS; ++w) {
++        const int32_t sp = b[w];
++        if (sp < 0) break;
++        const size_t s = (size_t) sp;
++        if (s + 3 >= limit || !std::equal(src.begin() + s, src.begin() + s + 3, seq.begin() + n0)) continue;
++        if (src[s + 3] < 0 || (d1 >= 0 && src[s + 3] != d1)) continue;
++        int m = 3;
++        while (m < lk && (size_t) (m - 3) < s && n0 >= (size_t) (m - 3) + 1 && src[s - 1 - (m - 3)] == seq[n0 - 1 - (m - 3)] &&
++               src[s - 1 - (m - 3)] >= 0)
++            ++m;
++        if (!found || m > *best_m) *best_s = s, *best_m = m, found = true;
++    }
++    return found;
++}
++std::vector<int> sfx_lookup(const std::vector<int>& ctx, int lk, int d1, int* match, int lmin) {
++    Sfx& x = sfx();
++    std::vector<int> r;
++    if (match) *match = -1;
++    if (lk == 0 || ctx.size() <= 3) return r;
++    ++x.calls;
++    if (x.ctx != &ctx) sfx_begin(ctx);
++    // index the 3-grams that have a token after them: starts 0 .. size - 4 (the last 3-gram is the query)
++    while (x.indexed + 4 <= ctx.size()) x.ctx_t.add(&ctx[x.indexed], (int) x.indexed), ++x.indexed;
++    const size_t n0 = ctx.size() - 3;
++    size_t s = 0;
++    int m = 0;
++    if (sfx_pick(x.ctx_t, ctx, ctx.size(), ctx, n0, lk, d1, &s, &m)) {
++        const int k = std::min(lk, std::max(lmin, m));
++        r.assign(ctx.begin() + s + 3, ctx.begin() + std::min(ctx.size(), s + 3 + k));
++        if (match) *match = (int) s;
++        ++x.hits_ctx;
++    } else if (x.glob_cap && !x.glob.empty() && sfx_pick(x.glob_t, x.glob, x.glob.size(), ctx, n0, lk, d1, &s, &m)) {
++        const int k = std::min(lk, std::max(lmin, m));
++        for (size_t i = s + 3; i < x.glob.size() && (int) r.size() < k && x.glob[i] >= 0; ++i) r.push_back(x.glob[i]);
++        ++x.hits_glob;
++    }
++    r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
++    return r;
++}
++}  // namespace
++
++std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1, int* match) const {
++    return sfx().on ? sfx_lookup(ctx, LK_, d1, match, LOOKUP_MIN) : lookup_drafts(ctx, LK_, d1, match);   // [Claude] FNX_SFX
++}
+ 
+ // A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
+ // and the drafts are kept, a short match (new code) is mostly a coincidence
+@@ -447,12 +598,108 @@
+     return r;
+ }
+ 
++#if FNX_DF2
++// [Claude] DFlash2: one drafter for the engine (card 0), made at the first generate when FNX_DF2_PACK is set.
++//   FNX_DF2_PACK   the drafter pack (claude/dflash2-p100: tools dflash2_pack.py)
++//   FNX_DF2_MODEL  the target GGUF (its output.weight rows of the draft vocabulary become the drafter's head; must be Q8_0)
++//   FNX_DF2_VOCAB  the draft vocabulary (int32 token ids; Scream's engine/data/draft_vocab_sl.bin)
++//   FNX_DF2_K      drafts a round (1..7, default 7);  FNX_DF2=0 keeps it loaded but off
++// The engine must capture the drafter's taps (FNX_DF2_TAPS, the block inputs of the pack's tap layers + 1).
++namespace {
++struct Df2 {
++    df2::Drafter d;
++    float* stage = nullptr;   // [8][N] device: the anchor's embedding, then the mask's x7 (what the embed callback hands over)
++    float* lin = nullptr;     // [DF2_RING][taps][N] device: the prompt ring unwrapped for one context() call
++    int n = 0, k = 7, dev = 0;
++    bool on = false;
++    std::vector<float> emb;
++    long rounds = 0, offered = 0, accepted = 0;
++};
++Df2* df2_get(Engine& e) {
++    static Df2* g = nullptr;
++    static bool tried = false;
++    if (tried) return g;
++    tried = true;
++    const char* pack = std::getenv("FNX_DF2_PACK");
++    if (!pack || !*pack) return nullptr;
++    auto die = [](const std::string& m) { throw std::runtime_error("FNX_DF2: " + m); };
++    if (e.df2_ntaps() <= 0 || !e.df2_taps()) die("FNX_DF2_TAPS is not set (the engine captures no taps)");
++    const char* model = std::getenv("FNX_DF2_MODEL");
++    const char* vocf = std::getenv("FNX_DF2_VOCAB");
++    if (!model || !vocf) die("FNX_DF2_MODEL and FNX_DF2_VOCAB are needed");
++    auto* x = new Df2();
++    x->dev = e.df2_dev();
++    std::string err;
++    if (!x->d.load(pack, x->dev, err)) die("load: " + err);
++    x->n = x->d.hidden();
++    if ((int) x->d.tap_layers().size() != e.df2_ntaps()) die("the pack has " + std::to_string(x->d.tap_layers().size()) + " taps, FNX_DF2_TAPS " + std::to_string(e.df2_ntaps()));
++    std::vector<int32_t> voc;
++    {
++        std::ifstream f(vocf, std::ios::binary);
++        if (!f) die(std::string("cannot read ") + vocf);
++        int32_t v;
++        while (f.read((char*) &v, 4)) voc.push_back(v);
++    }
++    fnx::Gguf g2(model);
++    const fnx::Tensor& out = g2.t("output.weight");
++    const size_t rb = out.row_bytes();
++    if (rb != (size_t) x->n / 32 * 34) die("output.weight is not Q8_0 rows of the drafter's hidden size");
++    std::vector<uint8_t> head(voc.size() * rb);
++    for (size_t i = 0; i < voc.size(); ++i) std::memcpy(head.data() + i * rb, out.data + (size_t) voc[i] * rb, rb);
++    void* hd = nullptr;
++    cudaSetDevice(x->dev);
++    if (cudaMalloc(&hd, head.size()) != cudaSuccess || cudaMemcpy(hd, head.data(), head.size(), cudaMemcpyHostToDevice) != cudaSuccess) die("head upload");
++    if (cudaMalloc(&x->stage, (size_t) 8 * x->n * sizeof(float)) != cudaSuccess) die("stage");
++    if (cudaMalloc(&x->lin, (size_t) Engine::DF2_RING * e.df2_ntaps() * x->n * sizeof(float)) != cudaSuccess) die("ring copy");
++    std::vector<float> m((size_t) 8 * x->n);
++    for (int r = 1; r < 8; ++r) e.df2_embed(x->d.mask_token(), m.data() + (size_t) r * x->n);
++    cudaMemcpy(x->stage, m.data(), m.size() * sizeof(float), cudaMemcpyHostToDevice);
++    float* st = x->stage;
++    const int nn = x->n;
++    auto embed = [st, nn](const int32_t*, int rows, float* o, cudaStream_t s) {
++        cudaMemcpyAsync(o, st, (size_t) rows * nn * sizeof(float), cudaMemcpyDeviceToDevice, s);
++    };
++    if (!x->d.bind_raw(embed, hd, df2::Drafter::Head::q8_0, (int) voc.size(), voc, err)) die("bind: " + err);
++    x->k = (int) std::max<long long>(1, std::min<long long>(7, env_int("FNX_DF2_K", 7)));
++    x->on = env_int("FNX_DF2", 1) != 0;
++    x->emb.resize((size_t) x->n);
++    std::fprintf(stderr, "fnx: DFlash2 drafter on card %d: %s, %zu head rows, %d drafts a round%s\n", x->dev, pack, voc.size(), x->k,
++                 x->on ? "" : " (FNX_DF2=0: off)");
++    g = x;
++    return g;
++}
++}  // namespace
++#endif
++
+ Finish Session::generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
+                          GenStats& st) {
+     if (prompt_.empty()) throw std::runtime_error("session: generate without a prompt read");
+     e_.use_lane(lane_);
+     if (max_new < 1) throw std::runtime_error("session: max_new must be at least 1");
+     const bool sample = s.temperature > 0.f;
++#if FNX_DF2
++    Df2* df2 = df2_get(e_);   // [Claude] DFlash2: a new request starts with an empty ring (the prompt's rows give no taps yet)
++    bool df2_round = false;
++    long df2_r0 = df2 ? df2->rounds : 0, df2_a0 = df2 ? df2->accepted : 0, df2_o0 = df2 ? df2->offered : 0;
++    if (df2) {
++        std::string er;
++        if (!df2->d.reset(er)) throw std::runtime_error("FNX_DF2: reset: " + er);
++        // the prompt's last rows (the run the engine's prompt ring holds, ending at the anchor's position) as the drafter's context
++        const int P = e_.pos(), from = e_.df2_ring_from(P), R = Engine::DF2_RING;
++        if (df2->on && P > from) {
++            const size_t row = (size_t) e_.df2_ntaps() * df2->n * sizeof(float);
++            cudaSetDevice(df2->dev);
++            cudaDeviceSynchronize();   // the prompt pass's ring copies
++            for (int q = from; q < P;) {
++                const int at = q % R, k = std::min(P - q, R - at);
++                cudaMemcpy((char*) df2->lin + (size_t) (q - from) * row, (const char*) e_.df2_ring() + (size_t) at * row, (size_t) k * row,
++                           cudaMemcpyDeviceToDevice);
++                q += k;
++            }
++            if (!df2->d.context(df2->lin, P - from, from, er)) throw std::runtime_error("FNX_DF2: prompt context: " + er);
++        }
++    }
++#endif
+     int produced = 0;   // this call's tokens (st may carry an earlier call's)
+     check_sampling(s);
+     const bool penalize = penalizes(s);
+@@ -495,12 +742,36 @@
+         }
+         return best;
+     };
++#if FNX_DF2
++    // [Claude] DFlash2 vs the MTP chain, each round: per DFlash2 position the decayed rate a draft that got there stood, a window's verify time
++    // by its rows (measured on every round) and the drafter's call time; the option with the most tokens expected per ms wins, and the one
++    // not chosen is tried every FNX_DF2_EXPLORE-th round so its rate follows the text
++    std::vector<double> dtried(7, 1.0), dstood(7, 0.6), vsum((size_t) MAXT + 1, 0.0), vn((size_t) MAXT + 1, 0.0);
++    double df2_ms = 3.0, df2_ms_n = 0.0;
++    int df2_k = 0, since_df2 = 0, since_mtp = 0;
++    const int df2_explore = (int) std::max<long long>(2, env_int("FNX_DF2_EXPLORE", 16));
++    const auto vcost = [&](int T) {   // a T-row window's verify, measured or from the constants
++        if (T >= 1 && T <= MAXT && vn[(size_t) T] >= 2.0) return vsum[(size_t) T] / vn[(size_t) T];
++        return ROUND_MS + (T - 1) * DRAFT_ROW_MS;
++    };
++    const auto best_rate = [&](const std::vector<double>& tr, const std::vector<double>& sd, int kmax, double extra, double per_draft, bool mtp, int* kbest) {
++        double best = -1.0, expect = 1.0, reach = 1.0;
++        *kbest = 1;
++        for (int k = 1; k <= kmax; ++k) {
++            reach *= sd[(size_t) k - 1] / tr[(size_t) k - 1], expect += reach;
++            const double c = mtp ? round_cost(k) : vcost(k + 1) + extra + per_draft * k;
++            if (expect / c > best) best = expect / c, *kbest = k;
++        }
++        return best;
++    };
++#endif
+     std::mt19937_64 rng(s.seed ? *s.seed : std::random_device{}());
+     std::uniform_real_distribution<double> unif(0.0, 1.0);
+     const auto t0 = std::chrono::steady_clock::now();
+     timing_ = &st;
+     std::vector<int> ctx(prompt_);   // every token so far, the next window's first row last
+     int x = prompt_.back();
++    sfx_begin(ctx);   // [Claude] FNX_SFX: this request's context is indexed from scratch
+     std::vector<int> drafts;
+     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
+     bool mtp_round = false;   // the drafts are an MTP chain (its acceptance feeds chain_len)
+@@ -670,6 +941,19 @@
+                 break;
+             }
+         }
++#if FNX_DF2
++        if (df2 && df2->on) {
++            const size_t T = rows.size();
++            if (T <= (size_t) MAXT) vsum[T] = vsum[T] * DECAY + tr_vms, vn[T] = vn[T] * DECAY + 1.0;
++            if (df2_round) {
++                const int acc = n - 1;
++                for (int j = 0; j < (int) drafts.size() && j <= acc && j < 7; ++j) {
++                    dtried[(size_t) j] = dtried[(size_t) j] * DECAY + 1.0;
++                    dstood[(size_t) j] = dstood[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
++                }
++            }
++        }
++#endif
+         if (mtp_round) {   // chain position j was reached if every draft before it stood
+             const int acc = n - 1;
+             for (int j = 0; j < (int) drafts.size() && j <= acc; ++j) {
+@@ -721,6 +1005,15 @@
+         st.drafts_accepted += used - 1;
+         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
+         x = o[used - 1];
++#if FNX_DF2
++        if (df2 && df2->on) {   // [Claude] DFlash2: the committed rows' taps (positions p .. p + used - 1) into the drafter's ring
++            if (df2_round) df2->accepted += used - 1;
++            std::string er;
++            if (!df2->d.context(e_.df2_taps(), used, p, er)) throw std::runtime_error("FNX_DF2: context: " + er);
++            e_.df2_ring_window(p, used);   // the committed rows stay in the prompt ring for the next turn's request
++        }
++        df2_round = false;
++#endif
+         if (done) break;
+         // the draft layer reads the kept rows either way (its cells stay current for later turns)
+         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
+@@ -747,6 +1040,36 @@
+         // the MTP chain: each draft from the draft layer's own row for the one before
+         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
+         // chain cost prose ~0.9 ms a round)
++#if FNX_DF2
++        bool use_df2 = false;
++        if (df2 && df2->on) {   // [Claude] DFlash2 or the MTP chain: the better expected tokens per ms, the other explored now and then
++            int km = 1;
++            const double rm = best_rate(tried, stood, K_, 0.0, 0.0, true, &km);
++            const double rd = best_rate(dtried, dstood, df2->k, df2_ms, 0.0, false, &df2_k);
++            use_df2 = rd > rm ? since_mtp < df2_explore : since_df2 >= df2_explore;
++            if (use_df2) since_df2 = 0, ++since_mtp;
++            else since_mtp = 0, ++since_df2;
++            if (std::getenv("FNX_DF2_TRACE")) std::fprintf(stderr, "df2 %s: mtp %.4f (k %d) df2 %.4f (k %d) draft %.2f ms\n", use_df2 ? "D" : "M", rm, km, rd, df2_k, df2_ms);
++        }
++        if (use_df2) {   // [Claude] DFlash2: up to 7 drafts from the anchor x at position e_.pos(), fixed (qs empty: the exact verify stays)
++            const auto td = std::chrono::steady_clock::now();
++            e_.df2_embed(x, df2->emb.data());
++            cudaSetDevice(df2->dev);
++            if (cudaMemcpy(df2->stage, df2->emb.data(), (size_t) df2->n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
++                throw std::runtime_error("FNX_DF2: anchor upload");
++            int32_t t[7];
++            std::string er;
++            if (!df2->d.draft(x, e_.pos(), t, er)) throw std::runtime_error("FNX_DF2: draft: " + er);
++            df2_ms = df2_ms_n < 1.0 ? ms_since(td) : df2_ms * DECAY + ms_since(td) * (1.0 - DECAY);
++            df2_ms_n += 1.0;
++            drafts.assign(t, t + std::max(1, df2_k));
++            qs.assign(drafts.size(), Dist{});
++            df2_round = true;
++            ++df2->rounds;
++            df2->offered += (long) drafts.size();
++            continue;
++        }
++#endif
+         mtp_round = true;
+         if (iso_set != nullptr) {   // FNX_DRAFT_STOP_ISO: up to K drafts while the estimated survival holds
+             stop_iso::Chain chain(iso_set);
+@@ -785,6 +1108,16 @@
+     prompt_.clear();
+     timing_ = nullptr;
+     st.decode_ms = ms_since(t0);
++    if (sfx().on) {   // [Claude] FNX_SFX
++        sfx_end(ctx);
++        std::fprintf(stderr, "fnx: suffix lookup: %ld calls, %ld from this conversation, %ld from earlier ones (history %zu tokens)\n", sfx().calls,
++                     sfx().hits_ctx, sfx().hits_glob, sfx().glob.size());
++    }
++#if FNX_DF2
++    if (df2 && df2->rounds > df2_r0)
++        std::fprintf(stderr, "fnx: DFlash2: %ld rounds, %ld of %ld drafts stood (%.2f a round)\n", df2->rounds - df2_r0,
++                     df2->accepted - df2_a0, df2->offered - df2_o0, (double) (df2->accepted - df2_a0) / (double) (df2->rounds - df2_r0));
++#endif
+     e_.noc_report();   // memo_patch.py
+     return fin;
+ }
+--- a/build.sh	2026-12-04 14:03:05.000000000 +0200
++++ b/build.sh	2026-12-05 01:12:24.011992133 +0200
+@@ -27,6 +27,7 @@
+ # Steps: fetch and check the pinned llama.cpp headers (only headers are used; ggml is not built), regenerate
+ # engine/src/iq3s_x.cuh from them and compare, configure, build, then refuse a binary that can call a CUDA peer-access
+ # function (the engine exchanges sums through pinned host memory only), and warn if it cannot find its CUDA libraries.
++# [Claude] 2026-12-04: CARDS="2;4" also builds the 4-card variant (default 2, as in the original)
+ set -euo pipefail
+ HERE=$(cd "$(dirname "$0")" && pwd)
+ V32=0
+@@ -87,7 +88,7 @@
+ # --- configure and build (the production build: Release, sm_60, 2 cards, prompt-path jobs of 96 rows)
+ cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSCREAM_ENGINE_DIR="$ENGINE" \
+   -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_CXX_COMPILER="$HOSTCXX" \
+-  -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_PF_JOB="$PF_JOB" -DSCREAM_MODEL="$MODEL" \
++  -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS="${CARDS:-2}" -DSTRATA_SPLIT_PF_JOB="$PF_JOB" -DSCREAM_MODEL="$MODEL" \
+   -DSTRATA_GGML_DIR="$GG" ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"}
+ say "building with $JOBS jobs, prompt-path jobs of $PF_JOB rows (a full build took about 20 minutes on 2 x Xeon Bronze 3106; kernels_p2.cu alone about 17)"
+ nice -n 10 cmake --build "$B" --target strata-split-2 -j "$JOBS"
