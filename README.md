@@ -1,9 +1,9 @@
 <!-- Autor: Claude -->
 # P100 Laboratory
 
-[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://www.buymeacoffee.com/YOUR_USERNAME)
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/scriptery)
 
-> If this work saved you time or money, you can support it with a coffee: **https://www.buymeacoffee.com/YOUR_USERNAME**
+> If this work saved you time or money, you can support it with a coffee: **https://buymeacoffee.com/scriptery**
 
 **Running modern large language models (MoE models with up to ~240 GB of weights, up to 1M tokens of context) on four 2016-era NVIDIA Tesla P100 cards.**
 
@@ -104,4 +104,4 @@ modifies an upstream project and remains subject to that project's license; all 
 Overclocking and running hardware outside vendor specifications can damage hardware and corrupt results. The clock-unlock
 tooling we used was shared privately by its author and is **not** included or described step by step here.
 
-**Support:** [Buy me a coffee](https://www.buymeacoffee.com/YOUR_USERNAME) ☕
+**Support:** [Buy me a coffee](https://buymeacoffee.com/scriptery) ☕
